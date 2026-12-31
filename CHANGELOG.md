@@ -18,6 +18,23 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Markdown links with single-quoted or parenthesised titles, and
   reference-style link definitions (`[label]: docs/guide.md`), are now
   checked as `dead-link` (footnote definitions are not).
+- Link destinations with balanced parentheses (`docs/file(1).md`),
+  percent-encoding (`docs/Getting%20Started.md`), angle-bracket spaces
+  (`<docs/my file.md>`) and HTML `<a href>` anchors are resolved correctly
+  instead of being truncated or reported dead.
+- BOM/CRLF rule files lint correctly, and `--compile` output is normalised
+  so `--check` is stable across git autocrlf settings; a compile source
+  name containing `-->` cannot break out of the generated header comment.
+- `cd` persists across `;` and across lines inside a fenced block (shell
+  semantics), so `cd packages/web` then `pnpm run build` on the next line
+  resolves against that package; `yarn workspaces foreach -A run <script>`
+  and pnpm `...pkg` / `pkg...` dependency-graph selectors resolve too.
+- Glob-lite `**/*.md` now matches root-level `a.md` (zero directories) and
+  `docs/**` matches `docs` itself, so ignore/exclude patterns stop
+  silently missing root files.
+- Linting a file path errors instead of silently reporting OK; one
+  unreadable rule file becomes an `unreadable-file` diagnostic instead of
+  aborting the whole run. `AGENTS.override.md` (Codex) is discovered.
 - Double-backtick code spans (`` `src/x.ts` ``) are checked like
   single-backtick ones.
 

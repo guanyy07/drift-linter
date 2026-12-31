@@ -474,3 +474,72 @@ test("anchors, query strings and file:// links are not drift", () => {
     "[top](#agent-rules) [guide](docs/guide.md#setup) [raw](docs/guide.md?raw=1) [local](file:///tmp/x.md)");
   assert.deepEqual(lintRepo(root).diagnostics, []);
 });
+
+test("links: balanced parens, %20 decoding, angle-bracket spaces, HTML href", () => {
+  const root = fixture();
+  mkdirSync(join(root, "docs"));
+  writeFileSync(join(root, "docs/file(1).md"), "x");
+  writeFileSync(join(root, "docs/Getting Started.md"), "x");
+  writeFileSync(join(root, "docs/my file.md"), "x");
+  writeFileSync(join(root, "AGENTS.md"), [
+    "[a](docs/file(1).md)",
+    "[b](docs/Getting%20Started.md)",
+    "[c](<docs/my file.md>)",
+    '<a href="docs/file(1).md">d</a>',
+    '<a href="docs/gone.md">e</a>',
+  ].join("\n"));
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["docs/gone.md"]);
+});
+
+test("BOM/CRLF rules lint and compile stably", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), "\uFEFF---\r\nglobs: [\"src/**\"]\r\n---\r\nEntry: `src/index.ts`.\r\nBuild: `npm run build`.\r\n");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  const crlf = compileRules("# Rules\r\nBe nice.\r\n");
+  const lf = compileRules("# Rules\nBe nice.\n");
+  assert.deepEqual(crlf, lf);
+  const evil = compileRules("# Rules", { sourceName: "a-->\n# injected.md" });
+  assert.equal(evil["AGENTS.md"].split("\n")[0].match(/-->/g)?.length, 1);
+});
+
+test("cd persists across ; and across fenced lines; yarn foreach; pnpm ...selector", () => {
+  const root = fixture();
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@acme/web", scripts: { build: "tsc" } }));
+  writeFileSync(join(root, "AGENTS.md"), [
+    "`cd packages/web; pnpm run build`",
+    "```sh",
+    "cd packages/web",
+    "pnpm run build",
+    "pnpm run missing-script",
+    "```",
+    "`yarn workspaces foreach -A run build`",
+    "`pnpm --filter ...@acme/web run build`",
+    "`pnpm --filter @acme/web... run build`",
+  ].join("\n"));
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["missing-script"]);
+});
+
+test("matchPattern: globstar matches zero directories and the dir itself", () => {
+  assert.ok(matchPattern("**/*.md", "a.md"));
+  assert.ok(matchPattern("**/*.md", "x/y/a.md"));
+  assert.ok(matchPattern("docs/**", "docs"));
+  assert.ok(matchPattern("docs/**", "docs/a/b.md"));
+  assert.ok(!matchPattern("docs/**", "docsx/a.md"));
+});
+
+test("AGENTS.override.md is discovered; file root and unreadable file do not crash", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.override.md"), "See `src/gone.ts`.");
+  const r = lintRepo(root);
+  assert.equal(r.filesChecked, 1);
+  assert.equal(r.diagnostics[0]?.rule, "missing-path");
+  assert.throws(() => lintRepo(join(root, "AGENTS.override.md")), /not a directory/);
+  // Dangling symlink named like a rule file: stat fails in discovery, so it
+  // is skipped rather than crashing the run.
+  symlinkSync(join(root, "no-such-target.md"), join(root, "CLAUDE.md"));
+  assert.equal(lintRepo(root).filesChecked, 1);
+});

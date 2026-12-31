@@ -29,7 +29,8 @@ General:
   -h, --help              Show this help
   -v, --version           Show version
 
-Rule files checked: AGENTS.md, CLAUDE.md, GEMINI.md, CONVENTIONS.md,
+Rule files checked: AGENTS.md, AGENTS.override.md, CLAUDE.md, GEMINI.md,
+CONVENTIONS.md,
 .cursor/rules/*.mdc, .github/copilot-instructions.md,
 .github/instructions/*.instructions.md, .windsurf/rules/*.md,
 .continue/rules/*.md, .claude/rules/*.md, .clinerules (plus config ruleFiles).
@@ -72,7 +73,10 @@ function compile(flags: Map<string, string | true>): number {
   const targets = flags.has("--targets")
     ? (flags.get("--targets") as string).split(",").map((s) => s.trim()).filter(Boolean)
     : undefined;
-  const outputs = compileRules(readFileSync(src, "utf8"), { sourceName: basename(src), targets });
+  let source: string;
+  try { source = readFileSync(src, "utf8"); }
+  catch (e) { throw new UsageError(`cannot read compile source ${src}: ${(e as Error).message}`); }
+  const outputs = compileRules(source, { sourceName: basename(src), targets });
   const check = flags.has("--check");
   const force = flags.has("--force");
   const stale: string[] = [];
@@ -80,7 +84,11 @@ function compile(flags: Map<string, string | true>): number {
   const plan: Array<{ p: string; content: string }> = [];
   for (const [name, content] of Object.entries(outputs)) {
     const p = join(outDir, name);
-    const existing = existsSync(p) ? readFileSync(p, "utf8") : null;
+    let existing: string | null = null;
+    if (existsSync(p)) {
+      try { existing = readFileSync(p, "utf8"); }
+      catch (e) { throw new UsageError(`cannot read ${p}: ${(e as Error).message}`); }
+    }
     if (existing === content) { console.log(`unchanged ${p}`); continue; }
     if (check) { stale.push(p); continue; }
     if (existing !== null && !force) { conflicts.push(p); continue; }

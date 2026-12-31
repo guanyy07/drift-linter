@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "n
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 export type Severity = "error" | "warn";
-export type RuleId = "dead-link" | "missing-path" | "missing-script";
+export type RuleId = "dead-link" | "missing-path" | "missing-script" | "unreadable-file";
 export interface Diagnostic {
   file: string; line: number; rule: RuleId; severity: Severity;
   message: string; reference: string;
@@ -36,6 +36,7 @@ export class ConfigError extends Error {}
 /** Rule-file basenames recognised anywhere in the tree. Names verified against vendor docs (2026-12). */
 export const RULE_BASENAMES = new Set([
   "AGENTS.md",          // cross-tool standard (Codex, Cursor, Copilot, ...)
+  "AGENTS.override.md", // Codex (takes precedence over AGENTS.md per directory)
   "CLAUDE.md",          // Claude Code
   "CLAUDE.local.md",    // Claude Code (personal)
   "GEMINI.md",          // Gemini CLI
@@ -76,7 +77,7 @@ const COMMITTED_DOT_DIRS = new Set([
 // ---------------------------------------------------------------- config
 
 const CONFIG_KEYS = new Set(["ignorePaths", "ignoreReferences", "ignoreScripts", "exclude", "ruleFiles", "severity"]);
-const RULE_IDS = new Set<string>(["dead-link", "missing-path", "missing-script"]);
+const RULE_IDS = new Set<string>(["dead-link", "missing-path", "missing-script", "unreadable-file"]);
 
 export function validateConfig(raw: unknown, source = ".drift-linter.json"): DriftConfig {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw))
@@ -115,16 +116,21 @@ export function loadConfig(root: string, options: LintOptions = {}): DriftConfig
   return validateConfig(parsed, path);
 }
 
-/** Glob-lite: exact match, `dir/` prefix, `*` within a segment, `**` across segments. Nothing else is special. */
+/** Glob-lite: exact match, dir/ prefix, * within a segment, globstar across segments (globstar-slash also matches zero directories; a trailing globstar matches the directory itself). Nothing else is special. */
 export function matchPattern(pattern: string, value: string): boolean {
   const p = pattern.replace(/^\.\//, "");
   const v = value.replace(/^\.\//, "");
   if (p.endsWith("/") && !p.includes("*")) return v === p.slice(0, -1) || v.startsWith(p);
   if (!p.includes("*")) return v === p;
-  const re = new RegExp("^" + p.split("**").map((part) =>
-    part.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*"),
-  ).join(".*") + "$");
-  return re.test(v);
+  let re = "^";
+  for (let i = 0; i < p.length; i++) {
+    if (p.startsWith("**/", i)) { re += "(?:.*/)?"; i += 2; }
+    else if (p.startsWith("/**", i) && i + 3 === p.length) { re += "(?:/.*)?"; i += 2; }
+    else if (p.startsWith("**", i)) { re += ".*"; i += 1; }
+    else if (p[i] === "*") re += "[^/]*";
+    else re += p[i].replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`${re}$`).test(v);
 }
 const matchesAny = (patterns: string[] | undefined, value: string): boolean =>
   (patterns ?? []).some((p) => matchPattern(p, value));
@@ -178,7 +184,13 @@ export function findRuleFiles(rootInput: string, config: DriftConfig = {}): stri
 // ---------------------------------------------------------------- extraction
 
 /** Blank out YAML frontmatter (Cursor/Copilot globs are not real paths), keeping line numbers. */
+/** Strip a UTF-8 BOM and normalise CRLF/CR to LF (Windows-authored rules). */
+export function normalizeContent(content: string): string {
+  return content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+}
+
 export function stripFrontmatter(content: string): string {
+  content = normalizeContent(content);
   if (!content.startsWith("---")) return content;
   const end = content.indexOf("\n---", 3);
   if (end === -1) return content;
@@ -196,8 +208,17 @@ const NAMING_PLACEHOLDER = /^(kebab-case|camelCase|PascalCase|snake_case|SCREAMI
  * or return null when it is not a repo path reference (URL, anchor,
  * absolute/home/env-var path, placeholder, glob, generated output, ...).
  */
-export function normalizePathRef(raw: string): string | null {
+export function normalizePathRef(
+  raw: string,
+  opts: { decode?: boolean; allowSpace?: boolean } = {},
+): string | null {
   let v = raw.trim().replace(/^<|>$/g, "");
+  // Markdown link destinations are URLs: `docs/Getting%20Started.md` names
+  // the file with a space. Decode (guarded: a malformed % must not throw)
+  // only for link destinations, not code spans where % is literal.
+  if (opts.decode && /%[0-9a-fA-F]{2}/.test(v)) {
+    try { v = decodeURIComponent(v); } catch { /* keep literal */ }
+  }
   if (v.includes("...")) return null; // `it/...`, `src/...` — ellipsis placeholder (check before stripping dots)
   v = v.replace(/[),;]+$/, "").replace(/(?<!\.)\.$/, "");
   if (!v || v.length > 200) return null;
@@ -206,7 +227,7 @@ export function normalizePathRef(raw: string): string | null {
   if (v.startsWith("//") || v.startsWith("#")) return null;  // protocol-relative URL, anchor
   if (v.startsWith("/") || v.startsWith("~") || v.startsWith("$") || v.startsWith("%")) return null; // absolute, home, env
   if (/^[a-zA-Z]:[\\/]/.test(v) || v.startsWith("\\\\")) return null; // Windows / UNC absolute
-  if (/[<>{}*$?\\^|&"'`=]/.test(v) || v.includes("...") || v.includes(" ")) return null; // placeholder/glob/regex/shell
+  if (/[<>{}*$?\\^|&"'`=]/.test(v) || v.includes("...") || (!opts.allowSpace && v.includes(" "))) return null; // placeholder/glob/regex/shell
   if (v.startsWith("@")) return null;                        // scoped package ( @imports handled separately )
   v = v.split("#")[0].split("?")[0];                         // fragment / query
   v = v.replace(/:\d+(?::\d+)?$/, "");                       // :line[:col] suffix
@@ -307,6 +328,12 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   }
   if (mgr === "yarn" && sub === "workspaces") {
     scope = { type: "fanout" };
+    // Berry: `yarn workspaces foreach -A run lint` — the script follows
+    // the `run` token; without this, "foreach" itself was flagged missing.
+    if (args[j + 1] === "foreach") {
+      const runAt = args.indexOf("run", j + 2);
+      return runAt === -1 ? null : mk(args[runAt + 1]);
+    }
     return args[j + 1] === "run" ? mk(args[j + 2]) : mk(args[j + 1], true);
   }
   if (!allowRunless) return null; // prose: "yarn is great" is not a script reference
@@ -315,18 +342,63 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   return mk(sub, true);
 }
 
-/** Extract script references from a line of shell-ish text (code span or fenced block). */
-function extractScripts(text: string, line: number, allowRunless: boolean, out: Reference[]): void {
-  let cdDir: string | null = null;
+/**
+ * Extract script references from shell-ish text (code span or fenced line).
+ * `cd` persists across `;`/`&&` (shell semantics) and, inside a fenced
+ * block, across lines — the caller threads the returned cd state through.
+ * Returns the cd directory in effect after this text (null = repo root,
+ * "~" = somewhere unresolvable, which suppresses flagging).
+ */
+function extractScripts(
+  text: string, line: number, allowRunless: boolean, out: Reference[],
+  cdDir: string | null = null,
+): string | null {
   for (const part of text.split(/(\s*&&\s*|\s*;\s*|\s*\|\|\s*|\s*\|\s*)/)) {
-    if (/^\s*;\s*$/.test(part)) { cdDir = null; continue; }
     if (/^\s*(&&|\|\||\|)\s*$/.test(part)) continue;
     const seg = part.trim();
-    const cd = seg.match(/^cd\s+(\S+)$/);
-    if (cd) { cdDir = cd[1].replace(/^['"]|['"]$/g, ""); continue; }
+    const cd = seg.match(/^cd(?:\s+(\S+))?$/);
+    if (cd) {
+      const target = cd[1]?.replace(/^['"]|['"]$/g, "");
+      // `cd` alone / `cd -` / `cd ~` leave the repo: mark unresolvable.
+      cdDir = !target || target === "-" || target.startsWith("~") ? "~"
+        : cdDir && cdDir !== "~" && !target.startsWith("/")
+          ? `${cdDir}/${target}` : target;
+      continue;
+    }
     const ref = parseCommand(seg, line, cdDir, allowRunless);
     if (ref) out.push(ref);
   }
+  return cdDir;
+}
+
+/** Yield inline-link destinations from a line, honouring balanced parens. */
+function linkDestinations(text: string): string[] {
+  const out: string[] = [];
+  const re = /(?<!!)\[[^\]]*\]\(\s*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    let i = re.lastIndex;
+    if (text[i] === "<") {
+      const end = text.indexOf(">", i);
+      if (end === -1) continue;
+      out.push(text.slice(i, end + 1));
+      re.lastIndex = end + 1;
+      continue;
+    }
+    let depth = 0;
+    const start = i;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\") { i += 2; continue; }
+      if (c === "(") depth++;
+      else if (c === ")") { if (depth === 0) break; depth--; }
+      else if (/\s/.test(c) && depth === 0) break; // title follows
+      i++;
+    }
+    if (i > start) out.push(text.slice(start, i).replace(/\\([()])/g, "$1"));
+    re.lastIndex = Math.max(re.lastIndex, i);
+  }
+  return out;
 }
 
 export function extractReferences(content: string): Reference[] {
@@ -336,6 +408,7 @@ export function extractReferences(content: string): Reference[] {
   // shorter fence lines (docs about Markdown itself); only a same-char
   // fence at least as long closes it.
   let fence: { char: string; len: number; lang: string } | null = null;
+  let fenceCd: string | null = null;
   let ignoreNext = false;
   lines.forEach((raw, i) => {
     const line = i + 1;
@@ -346,10 +419,12 @@ export function extractReferences(content: string): Reference[] {
         // CommonMark: a backtick fence's info string cannot contain backticks.
         if (!(marker[0] === "`" && info.includes("`"))) {
           fence = { char: marker[0], len: marker.length, lang: info.trim().split(/\s+/)[0] ?? "" };
+          fenceCd = null;
           return;
         }
       } else if (marker[0] === fence.char && marker.length >= fence.len && info.trim() === "") {
         fence = null;
+        fenceCd = null;
         return;
       }
     }
@@ -359,20 +434,27 @@ export function extractReferences(content: string): Reference[] {
     if (fence?.lang === "diff" && /^\s*-/.test(raw)) return; // removed lines describe the past
     const text = raw.replace(/~~[^~]*~~/g, " ");       // strikethrough = explicitly deprecated
     if (fence !== null) {
-      extractScripts(text, line, true, refs);
+      fenceCd = extractScripts(text, line, true, refs, fenceCd);
       return;
     }
     // Reference-style link definitions: `[label]: docs/guide.md "Title"`.
     // Footnote definitions (`[^1]: ...`) are prose, not path references.
     const refDef = text.match(/^\s{0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)/);
     if (refDef) {
-      const v = normalizePathRef(refDef[1]);
+      const v = normalizePathRef(refDef[1], { decode: true, allowSpace: refDef[1].startsWith("<") });
       if (v) refs.push({ kind: "link", value: v, line });
     }
     // Markdown links (not images: badges/assets are not contract references).
-    // Titles may be "double", 'single', or (parenthesised).
-    for (const m of text.matchAll(/(?<!!)\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) {
-      const v = normalizePathRef(m[1]);
+    // Destinations may contain balanced parentheses (`docs/file(1).md`),
+    // angle-bracket form with spaces (`<docs/my file.md>`), and an optional
+    // title — parse the destination instead of stopping at the first `)`.
+    for (const dest of linkDestinations(text)) {
+      const v = normalizePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
+      if (v) refs.push({ kind: "link", value: v, line });
+    }
+    // HTML anchors are links too (`<a href="docs/guide.md">`).
+    for (const m of text.matchAll(/<a\s[^>]*href\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      const v = normalizePathRef(m[1] ?? m[2], { decode: true, allowSpace: true });
       if (v) refs.push({ kind: "link", value: v, line });
     }
     // @imports (Claude Code / Gemini CLI): @docs/foo.md, @./local.md
@@ -501,7 +583,12 @@ const FIXTURE_SEGMENTS = new Set(["__fixtures__", "__snapshots__", "fixtures"]);
 function buildSuffixIndex(root: string): Map<string, number> {
   const index = new Map<string, number>(); // suffix -> 1 = real path, 2 = fixture path
   const seen = new Set<string>();
+  // Bound memory on huge monorepos: past the cap, new suffixes are not
+  // indexed (missing-path may warn where it would have passed — it is
+  // warn-only; dead-link checks are exact and unaffected).
+  const MAX_INDEX_ENTRIES = 2_000_000;
   const add = (rel: string): void => {
+    if (index.size >= MAX_INDEX_ENTRIES) return;
     const segs = rel.split("/");
     const flag = segs.some((s) => FIXTURE_SEGMENTS.has(s)) ? 2 : 1;
     for (let i = Math.max(0, segs.length - 8); i < segs.length; i++) {
@@ -532,11 +619,18 @@ function buildSuffixIndex(root: string): Map<string, number> {
 
 const DEFAULT_SEVERITY: Record<RuleId, Severity> = {
   "dead-link": "error", "missing-script": "error", "missing-path": "warn",
+  "unreadable-file": "error",
 };
 
 export function lintRepo(rootInput: string, options: LintOptions = {}): LintResult {
   const root = resolve(rootInput);
   if (!existsSync(root)) throw new ConfigError(`path does not exist: ${root}`);
+  // Linting a file path used to silently report "0 rule files, OK".
+  let rootStat;
+  try { rootStat = statSync(root); } catch (e) {
+    throw new ConfigError(`cannot stat ${root}: ${(e as Error).message}`);
+  }
+  if (!rootStat.isDirectory()) throw new ConfigError(`path is not a directory: ${root}`);
   const config = loadConfig(root, options);
   const files = findRuleFiles(root, config);
   // One package.json cache per lint run: script resolution otherwise
@@ -563,7 +657,10 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
     switch (scope.type) {
       case "fanout": return has(packages);
       case "package": {
-        const target = scope.target;
+        // pnpm dependency-graph selectors: "...pkg" (pkg + dependents),
+        // "pkg..." (pkg + dependencies), "pkg^..." — the named package's
+        // scripts are the contract either way.
+        const target = scope.target.replace(/^\.\.\./, "").replace(/\^?\.\.\.$/, "");
         const byName = packages.filter((p) => p.name === target);
         if (byName.length) return has(byName);
         if (!target.startsWith("@") && (target.startsWith(".") || existsSync(resolve(root, target)))) {
@@ -615,7 +712,18 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
 
   for (const file of files) {
     const rel = relative(root, file).split(sep).join("/");
-    const content = readFileSync(file, "utf8");
+    let content: string;
+    try {
+      content = readFileSync(file, "utf8");
+    } catch (e) {
+      // One unreadable rule file (EACCES, dangling symlink target, race)
+      // must not abort the whole lint and lose every other result.
+      const sev = severityFor("unreadable-file");
+      if (sev !== "off")
+        diagnostics.push({ file: rel, line: 1, rule: "unreadable-file", severity: sev,
+          message: `Rule file could not be read: ${(e as Error).message}`, reference: rel });
+      continue;
+    }
     for (const ref of extractReferences(content)) {
       if (ignoredRef(ref.value)) continue;
       if (ref.kind === "script") {
@@ -686,9 +794,13 @@ export interface CompileOptions {
 
 /** Compile one source rule file to every agent format. Output is deterministic. */
 export function compileRules(source: string, options: CompileOptions = {}): Record<string, string> {
+  // Normalise BOM/CRLF so --check is stable across git autocrlf settings.
   const body = stripFrontmatter(source).trim() + "\n";
   const hash = createHash("sha256").update(body).digest("hex").slice(0, 12);
-  const header = `<!-- Generated by drift-linter from ${options.sourceName ?? "the source rules file"} (sha256:${hash}). Edit the source, then re-run drift-linter --compile. -->\n\n`;
+  // A source name containing "-->" must not break out of the header comment.
+  const sourceName = (options.sourceName ?? "the source rules file")
+    .replace(/[<>\r\n]/g, " ").replace(/--+/g, "-");
+  const header = `<!-- Generated by drift-linter from ${sourceName} (sha256:${hash}). Edit the source, then re-run drift-linter --compile. -->\n\n`;
   const all: Record<string, string> = {
     "AGENTS.md": header + body,
     "CLAUDE.md": header + body,
