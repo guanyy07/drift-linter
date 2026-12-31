@@ -138,13 +138,18 @@ version strings, dates, `host:port`, placeholders (`src/<mod>/x.ts`,
 in the path (`packages/next/dist/`, `wrangler-dist/cli.js`), tool-generated
 hidden dirs (`.build/`, `.search-index/`), extension-only tokens
 (`.spec.ts`), naming-convention examples (`kebab-case.ts`, `PascalCase.tsx`),
-member expressions (`process.env`), ellipsis placeholders (`it/...`),
+member expressions (`process.env`), ellipsis placeholders (`it/...`,
+`src/…/`), symbol placeholders (`worker-♫/`),
 import specifiers and git refs (`next/link`, `origin/main`), `owner/repo`
 tokens (`actions/checkout`, and this repo's own slug from `package.json`
 repository / git origin), strikethrough text, removed lines in `diff`
 fences, and package-manager builtins (`npm ci`, `pnpm dlx`, ...). Prose like
 "yarn is great" is not a script reference. Symlinked rule files
 (`CLAUDE.md -> AGENTS.md`) are checked once.
+
+Non-ASCII paths (`docs/指南.md`, `docs/café.md`) are checked like any
+other reference, with NFC/NFD normalisation so macOS-created filenames
+match on Linux CI.
 
 Suppress a single line with `<!-- drift-ignore -->`, or the next line with
 `<!-- drift-ignore-next-line -->`.

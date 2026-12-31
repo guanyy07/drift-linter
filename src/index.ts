@@ -244,10 +244,16 @@ export function normalizePathRef(
   if (opts.decode && /%[0-9a-fA-F]{2}/.test(v)) {
     try { v = decodeURIComponent(v); } catch { /* keep literal */ }
   }
-  if (v.includes("...")) return null; // `it/...`, `src/...` — ellipsis placeholder (check before stripping dots)
+  if (v.includes("...") || v.includes("…")) return null; // `it/...`, `src/…` — ellipsis placeholder (check before stripping dots)
   v = v.replace(/[),;]+$/, "").replace(/(?<!\.)\.$/, "");
   if (!v || v.length > 200) return null;
-  if (/[^\x00-\x7F]/.test(v)) return null; // `worker-♫/` style placeholders; real non-ASCII paths are vanishingly rare in rules
+  // Non-ASCII filenames are real (`docs/指南.md`, `docs/café.md`) and must
+  // be checked like any other path; only symbol/format characters mark a
+  // placeholder (`worker-♫/`, emoji, zero-width tricks). NFC-normalise so
+  // a reference typed on macOS (NFD) matches the NFC name in git.
+  v = v.normalize("NFC");
+  for (const ch of v)
+    if (ch.codePointAt(0)! > 0x7f && /[\p{S}\p{C}]/u.test(ch)) return null;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(v)) return null;      // any URI scheme: https:, mailto:, file:, vscode:
   if (v.startsWith("//") || v.startsWith("#")) return null;  // protocol-relative URL, anchor
   if (v.startsWith("/") || v.startsWith("~") || v.startsWith("$") || v.startsWith("%")) return null; // absolute, home, env
@@ -483,7 +489,7 @@ export function extractReferences(content: string): Reference[] {
       if (v) refs.push({ kind: "link", value: v, line });
     }
     // @imports (Claude Code / Gemini CLI): @docs/foo.md, @./local.md
-    for (const m of text.matchAll(/(?:^|\s)@(\.?\.?\/[^\s`]+|[A-Za-z0-9._-]+\/[^\s`]*\.[A-Za-z0-9]+)/g)) {
+    for (const m of text.matchAll(/(?:^|\s)@(\.?\.?\/[^\s`]+|[\p{L}\p{N}._-]+\/[^\s`]*\.[A-Za-z0-9]+)/gu)) {
       const v = normalizePathRef(m[1]);
       if (v) refs.push({ kind: "path", value: v, line });
     }
@@ -619,6 +625,10 @@ function buildSuffixIndex(root: string): Map<string, number> {
     for (let i = Math.max(0, segs.length - 8); i < segs.length; i++) {
       const suffix = segs.slice(i).join("/");
       index.set(suffix, (index.get(suffix) ?? 0) | flag);
+      // References are NFC-normalised; a file stored NFD (macOS-created)
+      // must still satisfy them on a byte-exact filesystem (Linux CI).
+      const nfc = suffix.normalize("NFC");
+      if (nfc !== suffix) index.set(nfc, (index.get(nfc) ?? 0) | flag);
     }
   };
   const walk = (dir: string): void => {
@@ -860,7 +870,9 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
         const sev = severityFor(rule);
         if (sev === "off") continue;
         const candidates = [resolve(dirname(file), ref.value), resolve(root, ref.value)];
-        if (candidates.some((c) => existsSync(c))) continue;
+        // Same path in NFD form: the file may be stored decomposed even
+        // though the (NFC-normalised) reference is composed.
+        if (candidates.some((c) => existsSync(c) || existsSync(c.normalize("NFD")))) continue;
         const clean = ref.value.replace(/\/$/, "").replace(/^(\.\/|\.\.\/)+/, "");
         // References escaping the repo root point at a sibling checkout
         // (`../../../vscode-tools/...`) — not this repo's contract. Unless

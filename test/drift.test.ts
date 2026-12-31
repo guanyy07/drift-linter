@@ -147,6 +147,28 @@ test("@imports are checked like paths", () => {
   assert.equal(r.diagnostics[0].reference, "docs/missing.md");
 });
 
+test("non-ASCII paths are checked; symbol placeholders still ignored", () => {
+  const root = fixture();
+  mkdirSync(join(root, "文档"));
+  writeFileSync(join(root, "文档/指南.md"), "# 指南");
+  // Stored decomposed (NFD, as macOS creates it); referenced composed.
+  writeFileSync(join(root, "文档/cafe\u0301.md"), "# café");
+  writeFileSync(join(root, "AGENTS.md"), [
+    "[指南](文档/指南.md)、[café](文档/café.md)、`文档/指南.md` 都在。",
+    "@文档/指南.md",
+    "占位符不是路径：`worker-♫/index.ts`、`src/…/index.ts`。",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // A deleted non-ASCII target is drift, not silently skipped.
+  writeFileSync(join(root, "AGENTS.md"),
+    "[旧指南](文档/已删除.md) 与 `文档/不存在.md`。");
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => [d.rule, d.reference]), [
+    ["dead-link", "文档/已删除.md"],
+    ["missing-path", "文档/不存在.md"],
+  ]);
+});
+
 test("builtin manager commands are not scripts; env prefixes and flags are handled", () => {
   const root = fixture();
   writeFileSync(join(root, "AGENTS.md"), [

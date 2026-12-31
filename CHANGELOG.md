@@ -32,6 +32,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Non-ASCII paths (`docs/指南.md`, `docs/café.md`) are now checked like
+  any other reference instead of being silently skipped as placeholders;
+  only symbol/format characters (`worker-♫/`, emoji, zero-width) and
+  ellipsis placeholders (`src/…/`) are still ignored. References are
+  NFC-normalised and NFD-stored files (macOS-created) still match on
+  byte-exact filesystems. `@文档/指南.md` imports resolve too.
 - Tilde fences (`~~~`) and long fences (```` ```` ````) are recognised:
   paths quoted inside them are examples, not drift, and a short fence line
   inside a long fence no longer ends the block early. Scripts in tilde
