@@ -375,7 +375,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
       reference, with a safe `--fix` for unambiguous 1:1 renames
 - [ ] `--changed-only` / baseline mode for incremental adoption
 - [x] Task-runner awareness (`turbo`, `nx`)
-- [ ] `pnpm-workspace.yaml` globs
+- [x] `pnpm-workspace.yaml` globs
 - [ ] Symbol-level checks (does `src/index.ts` still export `foo`?)
 - [x] SARIF output for GitHub code scanning (`--sarif`)
 

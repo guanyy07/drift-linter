@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `pnpm-workspace.yaml` awareness: when `packages:` globs are declared
+  (block or flow style, `*`/`**`/`?`, `{a,b}` braces, `!` negations),
+  only matching directories plus the root count as workspace members —
+  a script that exists only in a non-member `examples/` app no longer
+  masks a missing script in `pnpm -r run …` / `--filter` references.
+  No `packages:` key or unmodelled glob syntax fails open (every
+  package counts), never a false positive.
+
 - Task-runner awareness: `turbo run build test` / `turbo build` /
   `turbo watch dev` (with `--filter`, pass-through `--` args excluded)
   resolve against `turbo.json` tasks and in-scope package scripts;

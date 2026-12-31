@@ -764,15 +764,142 @@ function ownRepoSlug(root: string, rootPkg: Pkg | null): string | null {
   } catch { return null; }
 }
 
-/** All package.json files under root (monorepo members), depth-capped. */
+/**
+ * Workspace member globs from `pnpm-workspace.yaml` (`packages:`), or null
+ * when there is no usable declaration — no file, no `packages:` key (the
+ * file may exist only for catalog/settings), or syntax we do not model
+ * (anchors, extglobs, character classes). Null means "every package.json
+ * under root counts", the pre-existing behaviour: when in doubt we widen
+ * the member set rather than risk a false missing-script. An explicit
+ * empty list is honoured (root only).
+ */
+function pnpmWorkspaceGlobs(root: string): string[] | null {
+  let text: string;
+  try { text = readFileSync(join(root, "pnpm-workspace.yaml"), "utf8"); }
+  catch { return null; }
+  const lines = text.split(/\r?\n/);
+  const unquote = (s: string): string => {
+    s = s.trim().replace(/\s+#.*$/, "").trim();
+    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"')))
+      return s.slice(1, -1);
+    return s;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^packages\s*:\s*(.*)$/);
+    if (!m) continue;
+    const rest = m[1].trim();
+    if (rest.startsWith("[")) { // flow style: packages: ['a/*', "b/*"]
+      if (!rest.endsWith("]")) return null;
+      const inner = rest.slice(1, -1).trim();
+      if (inner === "") return [];
+      // Split on top-level commas only: '{packages,apps}/*' is one glob.
+      const items: string[] = [];
+      let depth = 0, quote = "", last = 0;
+      for (let k = 0; k < inner.length; k++) {
+        const c = inner[k];
+        if (quote) { if (c === quote) quote = ""; }
+        else if (c === "'" || c === '"') quote = c;
+        else if (c === "{") depth++;
+        else if (c === "}") depth--;
+        else if (c === "," && depth === 0) { items.push(inner.slice(last, k)); last = k + 1; }
+      }
+      items.push(inner.slice(last));
+      return items.map(unquote);
+    }
+    if (rest !== "" && !rest.startsWith("#")) return null; // anchor/alias etc.
+    const globs: string[] = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j];
+      if (/^\s*(#.*)?$/.test(line)) continue;
+      const item = line.match(/^\s+-\s+(.+)$/) ?? line.match(/^-\s+(.+)$/);
+      if (!item) break; // dedent to the next key: list is over
+      globs.push(unquote(item[1]));
+    }
+    return globs;
+  }
+  return null;
+}
+
+/** Expand `{a,b}` alternation (one level, nestable via recursion). */
+function expandBraces(pattern: string): string[] {
+  const open = pattern.indexOf("{");
+  if (open === -1) return [pattern];
+  let depth = 0;
+  for (let i = open; i < pattern.length; i++) {
+    if (pattern[i] === "{") depth++;
+    else if (pattern[i] === "}" && --depth === 0) {
+      const inner = pattern.slice(open + 1, i);
+      const parts: string[] = [];
+      let d = 0, last = 0;
+      for (let k = 0; k < inner.length; k++) {
+        if (inner[k] === "{") d++;
+        else if (inner[k] === "}") d--;
+        else if (inner[k] === "," && d === 0) { parts.push(inner.slice(last, k)); last = k + 1; }
+      }
+      parts.push(inner.slice(last));
+      return parts.flatMap((p) =>
+        expandBraces(pattern.slice(0, open) + p + pattern.slice(i + 1)));
+    }
+  }
+  return [pattern]; // unbalanced: treated literally downstream
+}
+
+/** Glob (`*`, `**`, `?`, braces) to an anchored RegExp over posix rel paths. */
+function workspaceGlobToRegExp(pattern: string): RegExp | null {
+  if (/[[\]@+()|\\]/.test(pattern)) return null; // extglob/classes: not modelled
+  const alternatives = expandBraces(pattern.replace(/^\.\//, "").replace(/\/$/, ""))
+    .map((p) => {
+      let re = "";
+      for (let i = 0; i < p.length; i++) {
+        if (p.startsWith("**/", i)) { re += "(?:[^/]+/)*"; i += 2; }
+        else if (p.startsWith("/**", i) && i + 3 === p.length) { re += "(?:/.*)?"; i += 2; }
+        else if (p[i] === "*") re += "[^/]*";
+        else if (p[i] === "?") re += "[^/]";
+        else re += p[i].replace(/[.+^${}()|]/g, "\\$&");
+      }
+      return re;
+    });
+  return new RegExp(`^(?:${alternatives.join("|")})$`);
+}
+
+/**
+ * Member test from pnpm-workspace globs, or null when any glob is not
+ * modelled (fail open: every package counts). Negations (`!…`) exclude
+ * even when a positive glob matched, matching pnpm.
+ */
+function workspaceMemberTest(root: string): ((relDir: string) => boolean) | null {
+  const globs = pnpmWorkspaceGlobs(root);
+  if (globs === null) return null;
+  const positive: RegExp[] = [], negative: RegExp[] = [];
+  for (const g of globs) {
+    const negated = g.startsWith("!");
+    const re = workspaceGlobToRegExp(negated ? g.slice(1) : g);
+    if (!re) return null;
+    (negated ? negative : positive).push(re);
+  }
+  return (relDir) =>
+    positive.some((re) => re.test(relDir)) && !negative.some((re) => re.test(relDir));
+}
+
+/**
+ * All package.json files under root (monorepo members), depth-capped.
+ * When pnpm-workspace.yaml declares `packages:` globs, only matching
+ * directories (plus the root, always a member) count — a script that
+ * exists only in a non-member `examples/` app must not mask drift in
+ * `pnpm -r run …` / `--filter` references.
+ */
 function collectPackages(root: string, cache?: PkgCache): Pkg[] {
+  const isMember = workspaceMemberTest(root);
   const out: Pkg[] = [];
   const walk = (dir: string, depth: number): void => {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     if (entries.some((e) => e.name === "package.json")) {
-      const pkg = readPkg(dir, cache);
-      if (pkg) out.push(pkg);
+      const relDir = relative(root, dir).split(sep).join("/");
+      if (dir === root || !isMember || isMember(relDir)) {
+        const pkg = readPkg(dir, cache);
+        if (pkg) out.push(pkg);
+      }
     }
     if (depth >= 6) return;
     for (const e of entries) {

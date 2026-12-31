@@ -900,3 +900,44 @@ test("nx: plugin-inferred targets and unknown projects are never flagged", () =>
   writeFileSync(join(root, "AGENTS.md"), "`nx run ghost:build`.");
   assert.deepEqual(lintRepo(root).diagnostics, []);
 });
+
+test("pnpm-workspace globs: non-member packages do not mask missing scripts", () => {
+  const root = fixture();
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@acme/web", scripts: { dev: "vite" } }));
+  mkdirSync(join(root, "examples/demo"), { recursive: true });
+  writeFileSync(join(root, "examples/demo/package.json"),
+    JSON.stringify({ name: "demo", scripts: { showcase: "node ." } }));
+  writeFileSync(join(root, "pnpm-workspace.yaml"),
+    "packages:\n  - 'packages/*'\n\ncatalog:\n  react: ^19.0.0\n");
+  writeFileSync(join(root, "AGENTS.md"),
+    "`pnpm --filter @acme/web dev` and `pnpm -r run showcase`.");
+  // `showcase` exists only in the non-member example: fanout must flag it.
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "showcase"]]);
+});
+
+test("pnpm-workspace globs: negations, braces, flow style; unmodelled syntax fails open", () => {
+  const root = fixture();
+  for (const [dir, name] of [["packages/web", "@acme/web"], ["packages/legacy", "@acme/legacy"],
+      ["apps/docs", "@acme/docs"]] as const) {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, dir, "package.json"),
+      JSON.stringify({ name, scripts: { dev: "vite" } }));
+  }
+  writeFileSync(join(root, "AGENTS.md"), "`pnpm -r run dev`.");
+  writeFileSync(join(root, "pnpm-workspace.yaml"),
+    "packages: ['{packages,apps}/*', '!packages/legacy']\n");
+  assert.deepEqual(lintRepo(root).diagnostics, []); // web/docs are members
+  writeFileSync(join(root, "pnpm-workspace.yaml"),
+    "packages:\n  - 'packages/legacy'\n  - '!packages/legacy'\n");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => d.reference), ["dev"]);
+  // No packages key (catalog-only file) and unmodelled globs: fail open,
+  // every package counts, so nothing is flagged.
+  writeFileSync(join(root, "pnpm-workspace.yaml"), "catalog:\n  react: ^19.0.0\n");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  writeFileSync(join(root, "pnpm-workspace.yaml"),
+    "packages:\n  - 'packages/[a-z]*'\n");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+});
