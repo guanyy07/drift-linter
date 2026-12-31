@@ -21,3 +21,4 @@ jobs:
       - run: npm test
       # Dogfood: lint this repo's own agent rules with the freshly built CLI.
       - run: node dist/src/cli.js . --fail-on warn
+      - run: npm run demo

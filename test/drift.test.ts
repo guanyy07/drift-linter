@@ -421,3 +421,56 @@ test("CLI: --compile writes, refuses overwrite without --force, --check detects 
   // Compiled output lints clean against its own repo.
   assert.equal(runCli([root]).code, 0);
 });
+
+// --- boundary cases from the 2026-12 false-positive/miss review -------------
+
+test("tilde fences and long fences: quoted examples are not references", () => {
+  // ~~~ is a fence too; a path quoted inside it is an example, not drift.
+  assert.deepEqual(extractReferences("~~~\nsee `src/missing.ts`\n~~~"), []);
+  // ...but scripts in a tilde bash fence are still checked.
+  const tilde = extractReferences("~~~bash\nnpm run deploy\n~~~");
+  assert.deepEqual(tilde.map((r) => r.value), ["deploy"]);
+  // A four-backtick fence can contain triple-backtick lines (Markdown docs).
+  assert.deepEqual(
+    extractReferences("````md\n```\n`src/missing.ts`\n```\n````"),
+    [],
+  );
+});
+
+test("monorepo: --filter=<pkg> equals form targets exactly that package", () => {
+  const root = fixture(); // root scripts: build, test
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@acme/web", scripts: { dev: "vite" } }));
+  writeFileSync(join(root, "AGENTS.md"),
+    "`pnpm --filter=@acme/web dev` is fine. `pnpm --filter=@acme/web build` is drift: " +
+    "build exists at the root, but the targeted package has no such script.");
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["build"]);
+});
+
+test("link titles in single quotes and reference-style definitions are checked", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"),
+    "[a](docs/gone.md 'Old guide')\n[b][guide]\n\n[guide]: docs/also-gone.md \"Guide\"\n[^1]: A footnote, not a path.");
+  const r = lintRepo(root);
+  assert.deepEqual(
+    r.diagnostics.map((d) => d.reference).sort(),
+    ["docs/also-gone.md", "docs/gone.md"],
+  );
+  assert.ok(r.diagnostics.every((d) => d.rule === "dead-link" && d.severity === "error"));
+});
+
+test("double-backtick code spans are checked like single ones", () => {
+  const refs = extractReferences("Entry: `` `src/missing.ts` `` and `src/index.ts`.");
+  assert.deepEqual(refs.map((r) => r.value), ["src/missing.ts", "src/index.ts"]);
+});
+
+test("anchors, query strings and file:// links are not drift", () => {
+  const root = fixture();
+  mkdirSync(join(root, "docs"), { recursive: true });
+  writeFileSync(join(root, "docs/guide.md"), "# Guide");
+  writeFileSync(join(root, "AGENTS.md"),
+    "[top](#agent-rules) [guide](docs/guide.md#setup) [raw](docs/guide.md?raw=1) [local](file:///tmp/x.md)");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+});

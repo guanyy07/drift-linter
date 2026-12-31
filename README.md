@@ -28,16 +28,22 @@ npx github:guanyy07/drift-linter#v1.0.0 . --fail-on warn   # strict: warnings fa
 npx github:guanyy07/drift-linter#v1.0.0 . --json           # machine-readable diagnostics
 ```
 
-Real output, from the intentionally drifted repo in [`examples/`](./examples):
+Real output, from the intentionally drifted repo in [`examples/`](./examples).
+From a clone, `npm run demo` reproduces this plus the fixed repo and a
+compile round-trip verbatim (CI runs it too, so the docs cannot drift):
 
 ```console
-$ drift-linter examples/drifted-repo
+$ node dist/src/cli.js examples/drifted-repo
 AGENTS.md:4  error  missing-script  Script "bootstrap" is not defined in the relevant package.json
 AGENTS.md:10  error  missing-script  Script "test:unit" is not defined in the relevant package.json
 AGENTS.md:14  warn  missing-path  Referenced path "scripts/setup-db.sh" does not exist
 AGENTS.md:15  warn  missing-path  Referenced path "docs/architecture.md" does not exist
 
 4 problem(s) in 1 rule file(s)
+[exit 1]
+$ node dist/src/cli.js examples/fixed-repo
+drift-linter: OK (1 rule file(s) checked, no drift)
+[exit 0]
 ```
 
 Exit codes: `0` = no drift at or above `--fail-on`, `1` = drift found,
@@ -58,7 +64,11 @@ exists in the wrong package (`src/index.ts` in a sibling) passes
 `missing-path`; a common script name (`build`, `test`) defined in some
 workspace package passes an untargeted reference from the root rules;
 fixture/snapshot paths do *not* satisfy references that don't point into
-fixtures, so deleted real files are not masked by test data. Targeted
+fixtures, so deleted real files are not masked by test data; link
+*fragments/anchors* are stripped, not validated (`docs/guide.md#setup`
+checks the file, not the heading — anchor checking is link-checker
+territory); Windows-style backslash paths (`docs\guide.md`) are not
+checked. Targeted
 commands (`--filter`, `cd <dir> &&`) and `dead-link` stay strict. Paths are
 matched case-sensitively, so `.github/PULL_REQUEST_TEMPLATE.md` vs an actual
 `pull_request_template.md` is reported — on Linux CI that *is* drift.
@@ -196,17 +206,40 @@ drifts. Runtime on the largest tree (next.js, ~38k files) is ~3s.
 
 ## How it differs from other rule tools
 
-| | Style/structure scorers | Markdown linters | **Drift Linter** |
-| --- | --- | --- | --- |
-| Question answered | "Are the rules well-written?" | "Is the Markdown well-formed?" | "Do the rules still match the repo?" |
-| Checks paths/scripts exist | Sometimes, as one heuristic among many | No | Yes — that is the whole job |
-| Output | Score / grade | Style warnings | Deterministic diagnostics with file:line |
-| Cross-format compile | Rarely | No | Yes, with overwrite protection and `--check` |
-| Runtime deps | Varies | Varies | Zero |
+Compared by category, including where the other category is stronger:
+
+| | Style/structure scorers | Markdown / link checkers | Rule-sync tools | Hand-written CI script | **Drift Linter** |
+| --- | --- | --- | --- | --- | --- |
+| Question answered | "Are the rules well-written?" | "Is the Markdown/linking sound?" | "Are the per-tool copies identical?" | Whatever you coded | "Do the rules still match the repo?" |
+| Local paths exist | Sometimes, one heuristic among many | Links only, strict semantics | No | If you coded it | Yes: links strict, code-span paths exist-somewhere |
+| Package scripts exist (incl. monorepo targeting) | Rarely | No | No | If you coded it | Yes (`--filter`, `cd … &&`, fan-out; `=` forms too) |
+| External HTTP links / anchors | No | **Yes — their home turf; Drift Linter does not check these** | No | If you coded it | No (slow/flaky in CI; fragments stripped) |
+| Cross-format compile | Rarely | No | Yes, often more formats | No | Yes, 5 targets, overwrite protection + `--check` |
+| Output | Score / grade | Style/link warnings | Generated files | Whatever you coded | Deterministic diagnostics with file:line |
+| False-positive controls | Varies | Ignore files | n/a | You maintain them | Built-in exemptions + `drift-ignore` + config |
+| Runtime deps / network | Varies | Varies | Varies | Yours | Zero deps, offline, no LLM |
 
 Drift Linter deliberately does **not** score clarity, token budgets or
-structure, does not call an LLM, and does not check external HTTP links
-(slow and flaky in CI). Pair it with a style tool if you want both.
+structure, does not call an LLM, does not check external HTTP links or
+anchors, and cannot make an agent *obey* rules — it only verifies that
+what the rules reference still exists. Pair it with a style scorer and a
+link checker if you want those layers too; they are complements, not
+competitors it claims to replace.
+
+## Performance
+
+Reproduce with `npm run bench` (synthetic tree in a temp dir, warm OS
+cache, includes rule discovery + package collection + suffix index;
+`node_modules`/`.git`/`dist` skipped as in real runs). One run, Node v24:
+
+```console
+node v24.22.1 · lintRepo on synthetic tree (warm cache, incl. fs walk)
+  1000 files · 100 references · 20 runs · 21.9 ms/op
+ 10000 files · 500 references · 5 runs · 130.6 ms/op
+```
+
+Absolute numbers vary by machine and filesystem; on the largest real tree
+tried (next.js, ~38k files) a full run took ~3s (see validation below).
 
 ## FAQ
 

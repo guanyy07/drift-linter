@@ -271,7 +271,15 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   const nextValue = (): string | undefined => args[++j];
   while (j < args.length) {
     const a = args[j];
-    if (a === "--filter" || a === "-F" || a === "-w" || a === "--workspace") {
+    const eq = a.match(/^(--filter|--workspace|-w|-F|--dir|--prefix|--cwd)=(.+)$/);
+    if (eq) {
+      // `--filter=@acme/web` targets exactly that package, same as the
+      // space-separated form; treating it as untargeted would let the
+      // root/workspace fallback mask a deleted script.
+      if (["--filter", "--workspace", "-w", "-F"].includes(eq[1]))
+        scope = { type: "package", target: eq[2] };
+      else scope = { type: "dir", dir: eq[2] };
+    } else if (a === "--filter" || a === "-F" || a === "-w" || a === "--workspace") {
       const t = nextValue(); if (t) scope = { type: "package", target: t };
     } else if (a === "--dir" || a === "-C" || a === "--prefix" || a === "--cwd") {
       const t = nextValue(); if (t) scope = { type: "dir", dir: t };
@@ -324,23 +332,46 @@ function extractScripts(text: string, line: number, allowRunless: boolean, out: 
 export function extractReferences(content: string): Reference[] {
   const refs: Reference[] = [];
   const lines = stripFrontmatter(content).split("\n");
-  let fence: string | null = null;
+  // Fenced blocks: ``` or ~~~, any length >= 3. A longer fence can contain
+  // shorter fence lines (docs about Markdown itself); only a same-char
+  // fence at least as long closes it.
+  let fence: { char: string; len: number; lang: string } | null = null;
   let ignoreNext = false;
   lines.forEach((raw, i) => {
     const line = i + 1;
-    const fenceMatch = raw.match(/^\s*```(\w*)/);
-    if (fenceMatch) { fence = fence === null ? fenceMatch[1] : null; return; }
+    const fenceMatch = raw.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const [, marker, info] = fenceMatch;
+      if (fence === null) {
+        // CommonMark: a backtick fence's info string cannot contain backticks.
+        if (!(marker[0] === "`" && info.includes("`"))) {
+          fence = { char: marker[0], len: marker.length, lang: info.trim().split(/\s+/)[0] ?? "" };
+          return;
+        }
+      } else if (marker[0] === fence.char && marker.length >= fence.len && info.trim() === "") {
+        fence = null;
+        return;
+      }
+    }
     if (raw.includes("drift-ignore-next-line")) { ignoreNext = true; return; }
     if (ignoreNext) { ignoreNext = false; return; }
     if (raw.includes("drift-ignore")) return;
-    if (fence === "diff" && /^\s*-/.test(raw)) return; // removed lines describe the past
+    if (fence?.lang === "diff" && /^\s*-/.test(raw)) return; // removed lines describe the past
     const text = raw.replace(/~~[^~]*~~/g, " ");       // strikethrough = explicitly deprecated
     if (fence !== null) {
       extractScripts(text, line, true, refs);
       return;
     }
+    // Reference-style link definitions: `[label]: docs/guide.md "Title"`.
+    // Footnote definitions (`[^1]: ...`) are prose, not path references.
+    const refDef = text.match(/^\s{0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)/);
+    if (refDef) {
+      const v = normalizePathRef(refDef[1]);
+      if (v) refs.push({ kind: "link", value: v, line });
+    }
     // Markdown links (not images: badges/assets are not contract references).
-    for (const m of text.matchAll(/(?<!!)\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+"[^"]*")?\s*\)/g)) {
+    // Titles may be "double", 'single', or (parenthesised).
+    for (const m of text.matchAll(/(?<!!)\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) {
       const v = normalizePathRef(m[1]);
       if (v) refs.push({ kind: "link", value: v, line });
     }
@@ -350,8 +381,10 @@ export function extractReferences(content: string): Reference[] {
       if (v) refs.push({ kind: "path", value: v, line });
     }
     // Code spans: scripts or paths. Blank them out before scanning prose.
-    const prose = text.replace(/`([^`\n]+)`/g, (_whole, inner: string) => {
-      const v = inner.trim();
+    // Code spans, including double-backtick spans used to quote code that
+    // itself contains backticks: `` `src/x.ts` ``.
+    const prose = text.replace(/(`+)([^\n]+?)\1/g, (_whole, _ticks: string, inner: string) => {
+      const v = inner.trim().replace(/^`+|`+$/g, "").trim();
       const before = refs.length;
       extractScripts(v, line, true, refs);
       if (refs.length === before) {
@@ -383,7 +416,14 @@ const BIN_ALIASES: Record<string, string> = {
   "@angular/cli": "ng", "@nestjs/cli": "nest", "vue-tsc": "vue-tsc",
 };
 
-function readPkg(dir: string): Pkg | null {
+type PkgCache = Map<string, Pkg | null>;
+function readPkg(dir: string, cache?: PkgCache): Pkg | null {
+  if (cache?.has(dir)) return cache.get(dir)!;
+  const pkg = readPkgUncached(dir);
+  cache?.set(dir, pkg);
+  return pkg;
+}
+function readPkgUncached(dir: string): Pkg | null {
   try {
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
       name?: string; scripts?: Record<string, string>;
@@ -415,13 +455,13 @@ function ownRepoSlug(root: string, rootPkg: Pkg | null): string | null {
 }
 
 /** All package.json files under root (monorepo members), depth-capped. */
-function collectPackages(root: string): Pkg[] {
+function collectPackages(root: string, cache?: PkgCache): Pkg[] {
   const out: Pkg[] = [];
   const walk = (dir: string, depth: number): void => {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     if (entries.some((e) => e.name === "package.json")) {
-      const pkg = readPkg(dir);
+      const pkg = readPkg(dir, cache);
       if (pkg) out.push(pkg);
     }
     if (depth >= 6) return;
@@ -435,10 +475,10 @@ function collectPackages(root: string): Pkg[] {
 }
 
 /** Nearest package.json at or above `dir`, not escaping `root`. */
-function nearestPkg(root: string, dir: string): Pkg | null {
+function nearestPkg(root: string, dir: string, cache?: PkgCache): Pkg | null {
   let cur = resolve(dir);
   for (;;) {
-    const pkg = readPkg(cur);
+    const pkg = readPkg(cur, cache);
     if (pkg) return pkg;
     if (cur === root) return null;
     const parent = dirname(cur);
@@ -499,7 +539,10 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
   if (!existsSync(root)) throw new ConfigError(`path does not exist: ${root}`);
   const config = loadConfig(root, options);
   const files = findRuleFiles(root, config);
-  const packages = collectPackages(root);
+  // One package.json cache per lint run: script resolution otherwise
+  // re-reads and re-parses the same files for every reference.
+  const pkgCache: PkgCache = new Map();
+  const packages = collectPackages(root, pkgCache);
   const rootPkg = packages.find((p) => p.dir === root) ?? null;
   const diagnostics: Diagnostic[] = [];
 
@@ -526,17 +569,17 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
         if (!target.startsWith("@") && (target.startsWith(".") || existsSync(resolve(root, target)))) {
           // path selector, e.g. pnpm --filter ./packages/web (scoped names contain "/" too)
           const dir = resolve(root, target);
-          return has([readPkg(dir) ?? nearestPkg(root, dir)]);
+          return has([readPkg(dir, pkgCache) ?? nearestPkg(root, dir, pkgCache)]);
         }
         return null; // unknown workspace selector: do not guess
       }
       case "dir": {
         if (scope.dir.includes("$") || scope.dir.startsWith("~") || scope.dir.startsWith("/")) return null;
         const dir = existsSync(resolve(ruleDir, scope.dir)) ? resolve(ruleDir, scope.dir) : resolve(root, scope.dir);
-        return has([readPkg(dir) ?? nearestPkg(root, dir)]); // targeted: no root fallback (would mask drift)
+        return has([readPkg(dir, pkgCache) ?? nearestPkg(root, dir, pkgCache)]); // targeted: no root fallback (would mask drift)
       }
       default: {
-        const nearest = nearestPkg(root, ruleDir);
+        const nearest = nearestPkg(root, ruleDir, pkgCache);
         const direct = has([nearest, rootPkg]);
         if (direct !== false) return direct;
         // Package-level commands are routinely documented in the root rules

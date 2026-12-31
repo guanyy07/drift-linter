@@ -5,6 +5,9 @@ longer match reality; `fixed-repo/` is the same repo after fixing the drift.
 (The drifted copy is excluded from this project's own lint via
 `.drift-linter.json` — it is supposed to fail.)
 
+From a clone, `npm run demo` runs both repos below plus a compile
+round-trip and checks the exit codes (CI runs it too).
+
 ## The drift
 
 `drifted-repo/AGENTS.md` tells the agent to:

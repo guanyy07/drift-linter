@@ -6,6 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Tilde fences (`~~~`) and long fences (```` ```` ````) are recognised:
+  paths quoted inside them are examples, not drift, and a short fence line
+  inside a long fence no longer ends the block early. Scripts in tilde
+  bash fences are still checked.
+- `--filter=<pkg>` / `--workspace=<pkg>` / `--dir=<dir>` equals forms now
+  target exactly that package/directory instead of falling back to
+  root/workspace resolution, which could mask a deleted script.
+- Markdown links with single-quoted or parenthesised titles, and
+  reference-style link definitions (`[label]: docs/guide.md`), are now
+  checked as `dead-link` (footnote definitions are not).
+- Double-backtick code spans (`` `src/x.ts` ``) are checked like
+  single-backtick ones.
+
+### Added
+
+- `npm run demo`: reproduces the README/example output and a compile
+  round-trip from `examples/` (run in CI). README comparison table now
+  covers link checkers, rule-sync tools and hand-written CI scripts,
+  including where they are stronger (external links/anchors).
+- `npm run bench`: synthetic 1k/10k-file lint benchmark. `package.json`
+  reads are cached within a lint run instead of re-parsed per reference.
+
 ## [1.0.0] - 2026-12-31
 
 First stable release. The rule semantics below are the v1 contract:
