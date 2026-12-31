@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Changed-only mode for incremental adoption: `--changed-only` reports
+  only drift the current change could have caused (rule file changed,
+  referenced path deleted/renamed — renames contribute both sides,
+  script manifest changed for `missing-script`, or `.drift-linter.json`
+  changed); `--since <ref>` compares `<ref>...HEAD` plus the working
+  tree for PR CI. Pre-existing drift is hidden but counted, in text and
+  as `changedOnly: {changedFiles, hidden}` in JSON; it composes with
+  the baseline ratchet and refuses to combine with `--update-baseline`.
+  The composite Action gains a `since` input. Library:
+  `applyChangedOnly`.
+
 - Baseline ratchet for adopting on a repo that already has drift:
   `drift-linter --update-baseline` records today's diagnostics in
   `.drift-baseline.json` (identity = file + rule + reference + count;

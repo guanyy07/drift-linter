@@ -17,6 +17,10 @@ inputs:
     description: "Output format: text, json or sarif"
     required: false
     default: "text"
+  since:
+    description: "Git ref for changed-only mode (e.g. the PR base SHA): only drift this change could have caused is reported. Needs full history (actions/checkout with fetch-depth: 0)."
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -29,10 +33,14 @@ runs:
       working-directory: ${{ github.action_path }}
       run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
     - shell: bash
+      env:
+        DRIFT_SINCE: ${{ inputs.since }}
       run: |
+        args=("${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}")
+        if [ -n "$DRIFT_SINCE" ]; then args+=(--since "$DRIFT_SINCE"); fi
         case "${{ inputs.format }}" in
-          text)  node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" ;;
-          json)  node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" --json ;;
-          sarif) node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" --sarif ;;
+          text)  node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" ;;
+          json)  node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --json ;;
+          sarif) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --sarif ;;
           *) echo "::error::format must be text, json or sarif"; exit 2 ;;
         esac

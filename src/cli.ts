@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  COMPILE_TARGETS, ConfigError, applyBaseline, buildBaseline, compileRules,
+  COMPILE_TARGETS, ConfigError, applyBaseline, applyChangedOnly, buildBaseline, compileRules,
   formatSarif, formatText, lintRepo, parseBaseline, serializeBaseline,
 } from "./index.js";
 
@@ -28,6 +29,11 @@ Lint options:
   --update-baseline       Record current drift as the baseline (and prune
                           stale entries), then exit 0
   --no-baseline           Ignore any baseline file
+  --changed-only          Only report drift this change could have caused
+                          (rule file, referenced path, or script manifest
+                          changed vs HEAD, incl. staged/unstaged/untracked)
+  --since <ref>           Like --changed-only, but the change is
+                          <ref>...HEAD plus the working tree (PR mode)
 
 Compile options:
   --out <dir>             Output directory (default: .)
@@ -56,8 +62,8 @@ interface Parsed {
   positional: string[];
   flags: Map<string, string | true>;
 }
-const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline"]);
-const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--update-baseline", "--no-baseline", "--help", "-h", "--version", "-v"]);
+const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline", "--since"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--update-baseline", "--no-baseline", "--changed-only", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -125,6 +131,54 @@ function compile(flags: Map<string, string | true>): number {
   return 0;
 }
 
+/** Changed files (repo-root-relative to `root`) for --changed-only. */
+function gitChangedFiles(root: string, since: string | undefined): string[] {
+  if (since !== undefined && since.startsWith("-"))
+    throw new UsageError(`--since must be a git ref, got "${since}"`);
+  const git = (args: string[]): string => {
+    try {
+      return execFileSync("git", ["-C", root, ...args],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      const err = e as { stderr?: string; message: string };
+      const detail = (err.stderr ?? "").trim().split("\n")[0] ?? err.message;
+      throw new UsageError(
+        `--changed-only needs a git repository${since ? ` and a valid --since ref` : ""}: ${detail}`);
+    }
+  };
+  // Diagnostics are relative to `root`, git paths to the repo toplevel.
+  const prefix = git(["rev-parse", "--show-prefix"]).trim();
+  const files = new Set<string>();
+  const add = (path: string) => {
+    if (!path) return;
+    if (prefix) {
+      if (!path.startsWith(prefix)) return; // outside the linted root
+      path = path.slice(prefix.length);
+    }
+    if (path) files.add(path);
+  };
+  // --name-status -z: STATUS\0path\0, renames/copies carry old AND new
+  // (a rule file still referencing the old path is exactly the drift).
+  const addDiff = (args: string[]) => {
+    const parts = git(["diff", "--name-status", "-z", ...args]).split("\0");
+    for (let i = 0; i < parts.length; i++) {
+      const status = parts[i];
+      if (!status) continue;
+      add(parts[++i] ?? "");
+      if (/^[RC]/.test(status)) add(parts[++i] ?? "");
+    }
+  };
+  let hasHead = true;
+  try { execFileSync("git", ["-C", root, "rev-parse", "--verify", "-q", "HEAD"],
+    { stdio: "ignore" }); } catch { hasHead = false; }
+  if (since !== undefined) addDiff([`${since}...HEAD`]);
+  if (hasHead) addDiff(["HEAD"]);            // staged + unstaged
+  else addDiff(["--cached"]);                // fresh repo: index vs empty tree
+  for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"]).split("\0"))
+    add(f);                                  // untracked rule files count too
+  return [...files];
+}
+
 function main(): number {
   let parsed: Parsed;
   try { parsed = parseArgs(process.argv.slice(2)); }
@@ -156,6 +210,8 @@ function main(): number {
     const baselinePath = (flags.get("--baseline") as string | undefined) ??
       join(resolve(root), ".drift-baseline.json");
     if (flags.has("--update-baseline")) {
+      if (flags.has("--changed-only") || flags.has("--since"))
+        throw new UsageError("--update-baseline records the full picture; it cannot combine with --changed-only/--since");
       if (flags.has("--json") || flags.has("--sarif"))
         throw new UsageError("--update-baseline cannot combine with --json/--sarif");
       const baseline = buildBaseline(full);
@@ -179,11 +235,30 @@ function main(): number {
         stale: outcome.stale.reduce((n, e) => n + e.count, 0),
       };
     }
+    // Changed-only composes after the baseline (stale detection needs
+    // the full picture): of the new drift, keep what this change touched.
+    let changedNote: { changedFiles: number; hidden: number } | undefined;
+    if (flags.has("--changed-only") || flags.has("--since")) {
+      const changed = gitChangedFiles(root, flags.get("--since") as string | undefined);
+      const outcome = applyChangedOnly(result, changed);
+      result = outcome.result;
+      changedNote = { changedFiles: changed.length, hidden: outcome.hidden.length };
+    }
     if (flags.has("--sarif")) console.log(JSON.stringify(formatSarif(result, { version: VERSION }), null, 2));
     else if (flags.has("--json"))
-      console.log(JSON.stringify(baselineNote ? { ...result, baseline: baselineNote } : result, null, 2));
+      console.log(JSON.stringify({
+        ...result,
+        ...(baselineNote ? { baseline: baselineNote } : {}),
+        ...(changedNote ? { changedOnly: changedNote } : {}),
+      }, null, 2));
     else {
       console.log(formatText(result));
+      if (changedNote)
+        console.log(
+          `changed-only: ${changedNote.changedFiles} changed file(s)` +
+          (changedNote.hidden
+            ? `; ${changedNote.hidden} pre-existing problem(s) hidden (run without --changed-only for the full picture)`
+            : ""));
       if (baselineNote && (baselineNote.suppressed || baselineNote.stale))
         console.log(
           `baseline: ${baselineNote.suppressed} known problem(s) suppressed` +

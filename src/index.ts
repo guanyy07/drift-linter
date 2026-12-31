@@ -1668,3 +1668,79 @@ export function applyBaseline(result: LintResult, baseline: BaselineFile): Basel
     stale,
   };
 }
+
+// ------------------------------------------------------------ changed-only
+//
+// Incremental adoption, the other half of the baseline ratchet: on a PR
+// (or a dirty working tree) only diagnostics that this change could have
+// caused should fail the run. A diagnostic is "touched" when its rule
+// file changed, when the path it references changed (deleted/renamed
+// target, unchanged rule file), when a script-defining manifest changed
+// (missing-script), or when the drift-linter config itself changed
+// (which can create or remove any diagnostic). Everything else is
+// pre-existing drift this change did not introduce.
+
+export interface ChangedOnlyOutcome {
+  /** Diagnostics touched by the change (what CI should judge). */
+  result: LintResult;
+  /** Diagnostics hidden because the change could not have caused them. */
+  hidden: Diagnostic[];
+}
+
+const SCRIPT_MANIFESTS = new Set([
+  "package.json", "turbo.json", "nx.json", "project.json", "pnpm-workspace.yaml",
+]);
+
+const normRel = (p: string): string =>
+  p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+
+/** Resolve `ref` against the rule file's directory, repo-relative. */
+function refCandidates(file: string, reference: string): string[] {
+  const ref = normRel(reference);
+  if (!ref || ref.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(ref)) return [];
+  const dir = normRel(file).split("/").slice(0, -1);
+  const parts = [...dir];
+  for (const seg of ref.split("/")) {
+    if (seg === "." || seg === "") continue;
+    else if (seg === "..") { if (!parts.length) return [ref]; parts.pop(); }
+    else parts.push(seg);
+  }
+  const joined = parts.join("/");
+  return joined === ref ? [ref] : [ref, joined];
+}
+
+const touches = (changed: string, candidate: string): boolean =>
+  changed === candidate ||
+  changed.startsWith(candidate + "/") ||   // file under a referenced dir
+  candidate.startsWith(changed + "/");     // reference under a changed dir
+
+/**
+ * Keep only diagnostics the given changed files (repo-relative paths,
+ * as `git diff --name-status` reports them, renames contributing both
+ * sides) could have caused. Pure: the CLI gathers the file list.
+ */
+export function applyChangedOnly(
+  result: LintResult, changedFiles: Iterable<string>,
+): ChangedOnlyOutcome {
+  const changed = [...changedFiles].map(normRel).filter(Boolean);
+  const changedSet = new Set(changed);
+  const configChanged = changed.some((c) => basename(c) === ".drift-linter.json");
+  const manifestChanged = changed.some((c) => SCRIPT_MANIFESTS.has(basename(c)));
+  const kept: Diagnostic[] = [];
+  const hidden: Diagnostic[] = [];
+  for (const d of result.diagnostics) {
+    const touched =
+      configChanged ||
+      changedSet.has(normRel(d.file)) ||
+      (d.rule === "missing-script" && manifestChanged) ||
+      // A script name is not a path: `build` must not match build/out.js.
+      (d.rule !== "missing-script" &&
+        refCandidates(d.file, d.reference).some((cand) =>
+          changed.some((c) => touches(c, cand))));
+    (touched ? kept : hidden).push(d);
+  }
+  return {
+    result: { diagnostics: kept, filesChecked: result.filesChecked },
+    hidden,
+  };
+}

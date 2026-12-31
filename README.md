@@ -237,6 +237,24 @@ reported as **stale**; re-run `--update-baseline` to prune them, so the
 baseline only ever shrinks. `--baseline <path>` relocates the file and
 `--no-baseline` ignores it for a full-picture run.
 
+The other half of incremental adoption is **changed-only mode**: report
+only drift the current change could have caused — the rule file changed,
+the referenced path was deleted/renamed, a script manifest
+(`package.json`, `turbo.json`, …) changed, or the drift-linter config
+changed. Pre-existing drift elsewhere stays hidden (and is counted):
+
+```sh
+npx drift-linter --changed-only          # vs HEAD + working tree
+npx drift-linter --since origin/main     # PR mode: origin/main...HEAD
+```
+
+Renames contribute both paths, so renaming `src/keep.ts` surfaces the
+`AGENTS.md` line that still references it even though `AGENTS.md` itself
+is untouched. It composes with the baseline ratchet, and JSON output
+gains a `changedOnly: {changedFiles, hidden}` summary. In the GitHub
+Action, pass `since: ${{ github.event.pull_request.base.sha }}` with
+`actions/checkout` at `fetch-depth: 0`.
+
 ## CI usage
 
 Plain step:
@@ -392,7 +410,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 
 - [ ] Git-aware rename detection: suggest the replacement path for a dead
       reference, with a safe `--fix` for unambiguous 1:1 renames
-- [ ] `--changed-only` / baseline mode for incremental adoption
+- [x] `--changed-only` / `--since <ref>` and baseline mode for incremental adoption
 - [x] Task-runner awareness (`turbo`, `nx`)
 - [x] `pnpm-workspace.yaml` globs
 - [ ] Symbol-level checks (does `src/index.ts` still export `foo`?)
