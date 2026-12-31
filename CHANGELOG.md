@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Task-runner awareness: `turbo run build test` / `turbo build` /
+  `turbo watch dev` (with `--filter`, pass-through `--` args excluded)
+  resolve against `turbo.json` tasks and in-scope package scripts;
+  `nx run app:build`, `nx build app`, `nx run-many -t …` and
+  `nx affected --target=…` resolve against `project.json` targets,
+  `package.json` `nx.targets`/scripts and `nx.json` `targetDefaults`.
+  Unknown tasks/targets are `missing-script` errors; unparseable turbo
+  config, Nx plugin-inferred targets and unknown filters/projects are
+  never flagged. `npx turbo …` / `pnpm exec nx …` wrappers are seen
+  through.
+
 - Objective structural rules (all `warn` by default, so zero-config
   adoption never turns CI red): `oversized-instructions` (AGENTS.md
   chain over Codex's default 32 KiB `project_doc_max_bytes` budget —

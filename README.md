@@ -82,7 +82,7 @@ pkg/AGENTS.md:3  warn  conflicting-directive  Directive conflict: this file requ
 | Rule | Default severity | What it means |
 | --- | --- | --- |
 | `dead-link` | `error` | A Markdown link target does not exist (relative to the rule file or the repo root). Strict, because links have defined semantics. Links escaping the repo root are treated as sibling-checkout references and skipped, unless the target exists inside the repo (one `../` too many). |
-| `missing-script` | `error` | A referenced `npm`/`pnpm`/`yarn`/`bun` script is not defined in the relevant `package.json` (see monorepo resolution below). |
+| `missing-script` | `error` | A referenced `npm`/`pnpm`/`yarn`/`bun` script — or a `turbo` task / `nx` target — is not defined where it should be (see monorepo resolution below). |
 | `oversized-instructions` | `warn` | The AGENTS.md chain (root → nested, `AGENTS.override.md` wins its directory) exceeds the 32 KiB budget Codex loads by default (`project_doc_max_bytes`): the tail is truncated and deeper files can be dropped entirely. Reported once, where the chain first crosses. Raise `maxInstructionBytes` if you raised the Codex limit. |
 | `token-budget` | `warn` | A rule file exceeds ~4,000 estimated tokens (CJK ≈ 1 token/char, else ~4 chars/token — an estimate, not a tokenizer). It is paid on every agent turn. `maxRuleFileTokens` configures it; `0` disables. |
 | `shadowed-rule-file` | `warn` | `AGENTS.md` sits next to `AGENTS.override.md` in the same directory: Codex reads the override only, so the plain file never reaches the agent. |
@@ -343,8 +343,16 @@ checkout is exempt only for known generated locations — anything else
 belongs in `ignorePaths`.
 
 **What about scripts run through task runners (`turbo build`, `nx test`)?**
-Not checked yet — see Roadmap. The underlying package scripts are still
-checked wherever they are referenced directly.
+Checked. `turbo run build test`, `turbo build`, `turbo watch dev` and
+`--filter` forms resolve against `turbo.json` tasks (`tasks`/`pipeline`,
+including `pkg#task` keys) and the in-scope packages' scripts; an
+unparseable (JSONC) turbo config disables flagging rather than guessing.
+`nx run app:build`, `nx build app`, `nx run-many -t build,test` and
+`nx affected --target=build` resolve against `project.json` targets,
+`package.json` `nx.targets` and scripts, and `nx.json` `targetDefaults`;
+when `nx.json` declares plugins, unlisted targets are never flagged
+because plugins infer targets from config files. Unknown
+filters/projects are never flagged either.
 
 **Is the token count exact?**
 No — it is a documented estimate (CJK ≈ 1 token/char, everything else
@@ -366,7 +374,8 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 - [ ] Git-aware rename detection: suggest the replacement path for a dead
       reference, with a safe `--fix` for unambiguous 1:1 renames
 - [ ] `--changed-only` / baseline mode for incremental adoption
-- [ ] Task-runner awareness (`turbo`, `nx`) and `pnpm-workspace.yaml` globs
+- [x] Task-runner awareness (`turbo`, `nx`)
+- [ ] `pnpm-workspace.yaml` globs
 - [ ] Symbol-level checks (does `src/index.ts` still export `foo`?)
 - [x] SARIF output for GitHub code scanning (`--sarif`)
 

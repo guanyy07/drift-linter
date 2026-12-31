@@ -286,8 +286,8 @@ export function normalizePathRef(
 export type ScriptScope =
   | { type: "default" }                       // nearest package.json upward + repo root
   | { type: "dir"; dir: string }              // cd <dir> && ..., --prefix/--dir
-  | { type: "package"; target: string }       // pnpm --filter / yarn workspace / npm -w
-  | { type: "fanout" };                       // pnpm -r / npm --workspaces / yarn workspaces run
+  | { type: "package"; target: string; targets?: string[] } // pnpm --filter / yarn workspace / npm -w / turbo --filter / nx project
+  | { type: "fanout" };                       // pnpm -r / npm --workspaces / yarn workspaces run / turbo run / nx run-many
 
 export interface Reference {
   kind: "link" | "path" | "script";
@@ -296,6 +296,8 @@ export interface Reference {
   scope?: ScriptScope;
   /** Script referenced without `run` (`pnpm tsx`): may be a dependency binary, not a script. */
   runless?: boolean;
+  /** Task-runner reference (`turbo run build`, `nx run app:test`): value is the task/target name. */
+  runner?: "turbo" | "nx";
 }
 
 const MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -310,13 +312,114 @@ const BUILTINS: Record<string, Set<string>> = {
 const RUNLESS_LIFECYCLE = new Set(["test", "start", "stop", "restart"]);
 const SCRIPT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/; // no `/`: `bun run file.ts` runs a file, not a script
 
-/** Parse one shell-ish command segment; returns a script reference or null. */
-function parseCommand(segment: string, line: number, cdDir: string | null, allowRunless: boolean): Reference | null {
+/** Turbo subcommands that are never tasks. `run`/`watch` take task names; a bare task name is shorthand for `run`. */
+const TURBO_BUILTINS = new Set([
+  "login", "logout", "link", "unlink", "prune", "gen", "generate", "daemon",
+  "bin", "ls", "query", "help", "version", "docs", "telemetry",
+]);
+/** Turbo flags that consume the next token as their value. */
+const TURBO_VALUE_FLAGS = new Set([
+  "--concurrency", "--output-logs", "--env-mode", "--cache-dir", "--graph",
+  "--ui", "--log-order", "--log-prefix", "--framework-inference",
+]);
+/** Nx subcommands that are never targets. */
+const NX_BUILTINS = new Set([
+  "graph", "list", "show", "reset", "repair", "migrate", "init", "add", "g",
+  "generate", "new", "daemon", "report", "help", "version", "workspace-generator",
+  "workspace-lint", "connect-to-nx-cloud", "view-logs", "sync", "import",
+]);
+
+/**
+ * `turbo run build test --filter=@acme/web`, `turbo build`, `turbo watch dev`.
+ * Every named task is a reference. `--` ends task parsing (pass-through args
+ * belong to the tasks, not to turbo). Unknown bare flags are skipped without
+ * consuming a value: eating a task name would hide drift, while a flag value
+ * mistaken for a task is the rarer shape (known value flags are listed).
+ */
+function parseTurbo(args: string[], line: number, allowRunless: boolean): Reference[] {
+  const sub = args[0];
+  if (!sub || TURBO_BUILTINS.has(sub)) return [];
+  let rest: string[];
+  if (sub === "run" || sub === "watch") rest = args.slice(1);
+  else if (sub.startsWith("-")) return []; // `turbo --version` etc.
+  else {
+    if (!allowRunless) return []; // prose: "turbo build" as a noun phrase is not a command
+    rest = args;
+  }
+  const filters: string[] = [];
+  const tasks: string[] = [];
+  for (let k = 0; k < rest.length; k++) {
+    const a = rest[k];
+    if (a === "--") break;
+    const eq = a.match(/^(--filter|-F)=(.+)$/);
+    if (eq) { filters.push(eq[2]); continue; }
+    if (a === "--filter" || a === "-F") { if (rest[k + 1]) filters.push(rest[++k]); continue; }
+    if (TURBO_VALUE_FLAGS.has(a)) { k++; continue; }
+    if (a.startsWith("-")) continue;
+    if (SCRIPT_NAME.test(a) && !PATH_EXT.test(a)) tasks.push(a);
+  }
+  const scope: ScriptScope = filters.length
+    ? { type: "package", target: filters[0], targets: filters }
+    : { type: "fanout" };
+  return tasks.map((value) => ({ kind: "script" as const, value, line, scope, runner: "turbo" as const }));
+}
+
+/**
+ * Nx forms: `nx run app:build[:prod]`, `nx build app` (target shorthand,
+ * code spans/fences only), `nx run-many -t build,test [-p app,web]`,
+ * `nx affected --target=build`. A named project scopes the check to that
+ * project; no project means any project may define the target.
+ */
+function parseNx(args: string[], line: number, allowRunless: boolean): Reference[] {
+  const sub = args[0];
+  if (!sub || NX_BUILTINS.has(sub) || sub.startsWith("-")) return [];
+  const mk = (value: string, scope: ScriptScope): Reference[] =>
+    SCRIPT_NAME.test(value) && !PATH_EXT.test(value)
+      ? [{ kind: "script", value, line, scope, runner: "nx" }] : [];
+  if (sub === "run") {
+    const spec = args.slice(1).find((a) => !a.startsWith("-"));
+    if (!spec) return [];
+    const [project, target] = spec.split(":");
+    if (!target) return []; // `nx run app` names no target we can check
+    return mk(target, { type: "package", target: project });
+  }
+  if (sub === "run-many" || sub === "affected") {
+    const targets: string[] = [];
+    const projects: string[] = [];
+    for (let k = 1; k < args.length; k++) {
+      const a = args[k];
+      if (a === "--") break;
+      const eq = a.match(/^(--targets?|-t|--projects?|-p)=(.+)$/);
+      const list = (v: string) => v.split(",").map((s) => s.trim()).filter(Boolean);
+      if (eq) { (eq[1].startsWith("--t") || eq[1] === "-t" ? targets : projects).push(...list(eq[2])); continue; }
+      if (a === "-t" || a === "--target" || a === "--targets") { if (args[k + 1]) targets.push(...list(args[++k])); continue; }
+      if (a === "-p" || a === "--project" || a === "--projects") { if (args[k + 1]) projects.push(...list(args[++k])); continue; }
+    }
+    const scope: ScriptScope = projects.length
+      ? { type: "package", target: projects[0], targets: projects }
+      : { type: "fanout" };
+    return targets.flatMap((t) => mk(t, scope));
+  }
+  // Target shorthand: `nx build app`. In prose this is indistinguishable
+  // from ordinary words, so it needs a code span / fence like run-less scripts.
+  if (!allowRunless) return [];
+  const project = args.slice(1).find((a) => !a.startsWith("-"));
+  return mk(sub, project ? { type: "package", target: project } : { type: "fanout" });
+}
+
+/** Parse one shell-ish command segment; returns script/task references (possibly several). */
+function parseCommand(segment: string, line: number, cdDir: string | null, allowRunless: boolean): Reference[] {
   const tokens = segment.trim().split(/\s+/).map((t) => t.replace(/^['"`(]+|['"`,;)]+$/g, "")).filter(Boolean);
   let i = 0;
   while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]) || tokens[i] === "cross-env" || tokens[i] === "env")) i++;
+  // Runner wrappers: `npx turbo run build`, `pnpm exec nx run app:test`.
+  if ((tokens[i] === "npx" || tokens[i] === "bunx") && (tokens[i + 1] === "turbo" || tokens[i + 1] === "nx")) i++;
+  else if (MANAGERS.has(tokens[i] ?? "") && ["dlx", "exec", "x"].includes(tokens[i + 1] ?? "") &&
+           (tokens[i + 2] === "turbo" || tokens[i + 2] === "nx")) i += 2;
   const mgr = tokens[i];
-  if (!mgr || !MANAGERS.has(mgr)) return null;
+  if (mgr === "turbo") return parseTurbo(tokens.slice(i + 1), line, allowRunless);
+  if (mgr === "nx") return parseNx(tokens.slice(i + 1), line, allowRunless);
+  if (!mgr || !MANAGERS.has(mgr)) return [];
   let scope: ScriptScope = cdDir ? { type: "dir", dir: cdDir } : { type: "default" };
   const args = tokens.slice(i + 1);
   let j = 0;
@@ -343,19 +446,19 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
     j++;
   }
   const sub = args[j];
-  if (!sub) return null;
+  if (!sub) return [];
   const rest = args.slice(j + 1).filter((a) => !a.startsWith("-"));
   const fanoutTail = args.slice(j + 1).includes("--workspaces");
   const mk = (name: string | undefined, runless = false): Reference | null =>
     name && SCRIPT_NAME.test(name) && !PATH_EXT.test(name) && !BUILTINS[mgr].has(name)
       ? { kind: "script", value: name, line, scope: fanoutTail ? { type: "fanout" } : scope, runless }
       : null;
-  if (sub === "run" || sub === "run-script") return mk(rest[0]);
+  if (sub === "run" || sub === "run-script") return [mk(rest[0])].filter((r): r is Reference => r !== null);
   if (mgr === "yarn" && sub === "workspace") {
     const [target, maybeRun, script] = [args[j + 1], args[j + 2], args[j + 3]];
-    if (!target) return null;
+    if (!target) return [];
     scope = { type: "package", target };
-    return maybeRun === "run" ? mk(script) : mk(maybeRun, true);
+    return [maybeRun === "run" ? mk(script) : mk(maybeRun, true)].filter((r): r is Reference => r !== null);
   }
   if (mgr === "yarn" && sub === "workspaces") {
     scope = { type: "fanout" };
@@ -363,14 +466,14 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
     // the `run` token; without this, "foreach" itself was flagged missing.
     if (args[j + 1] === "foreach") {
       const runAt = args.indexOf("run", j + 2);
-      return runAt === -1 ? null : mk(args[runAt + 1]);
+      return runAt === -1 ? [] : [mk(args[runAt + 1])].filter((r): r is Reference => r !== null);
     }
-    return args[j + 1] === "run" ? mk(args[j + 2]) : mk(args[j + 1], true);
+    return [args[j + 1] === "run" ? mk(args[j + 2]) : mk(args[j + 1], true)].filter((r): r is Reference => r !== null);
   }
-  if (!allowRunless) return null; // prose: "yarn is great" is not a script reference
-  if (BUILTINS[mgr].has(sub)) return null;
-  if ((mgr === "npm" || mgr === "bun") && !RUNLESS_LIFECYCLE.has(sub)) return null;
-  return mk(sub, true);
+  if (!allowRunless) return []; // prose: "yarn is great" is not a script reference
+  if (BUILTINS[mgr].has(sub)) return [];
+  if ((mgr === "npm" || mgr === "bun") && !RUNLESS_LIFECYCLE.has(sub)) return [];
+  return [mk(sub, true)].filter((r): r is Reference => r !== null);
 }
 
 /**
@@ -396,8 +499,7 @@ function extractScripts(
           ? `${cdDir}/${target}` : target;
       continue;
     }
-    const ref = parseCommand(seg, line, cdDir, allowRunless);
-    if (ref) out.push(ref);
+    out.push(...parseCommand(seg, line, cdDir, allowRunless));
   }
   return cdDir;
 }
@@ -604,7 +706,13 @@ export function extractReferences(content: string): Reference[] {
 
 // ---------------------------------------------------------------- packages
 
-interface Pkg { dir: string; name?: string; scripts: Set<string>; bins: Set<string>; repository?: string; }
+interface Pkg {
+  dir: string; name?: string; scripts: Set<string>; bins: Set<string>; repository?: string;
+  /** Nx targets declared in package.json (`nx.targets`). */
+  nxTargets: Set<string>;
+  /** Legacy turbo pipeline tasks declared in package.json (`turbo.pipeline`). */
+  turboTasks: Set<string>;
+}
 
 /** Dependency name -> binary name when they differ (`pnpm tsc` runs typescript's bin). */
 const BIN_ALIASES: Record<string, string> = {
@@ -625,6 +733,8 @@ function readPkgUncached(dir: string): Pkg | null {
       name?: string; scripts?: Record<string, string>;
       dependencies?: Record<string, string>; devDependencies?: Record<string, string>;
       repository?: string | { url?: string };
+      nx?: { targets?: Record<string, unknown> };
+      turbo?: { pipeline?: Record<string, unknown>; tasks?: Record<string, unknown> };
     };
     const bins = new Set<string>();
     for (const dep of [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})]) {
@@ -632,7 +742,11 @@ function readPkgUncached(dir: string): Pkg | null {
       if (BIN_ALIASES[dep]) bins.add(BIN_ALIASES[dep]);
     }
     const repository = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;
-    return { dir, name: pkg.name, scripts: new Set(Object.keys(pkg.scripts ?? {})), bins, repository };
+    return {
+      dir, name: pkg.name, scripts: new Set(Object.keys(pkg.scripts ?? {})), bins, repository,
+      nxTargets: new Set(Object.keys(pkg.nx?.targets ?? {})),
+      turboTasks: new Set([...Object.keys(pkg.turbo?.pipeline ?? {}), ...Object.keys(pkg.turbo?.tasks ?? {})]),
+    };
   } catch { return null; }
 }
 
@@ -668,6 +782,76 @@ function collectPackages(root: string, cache?: PkgCache): Pkg[] {
   };
   walk(root, 0);
   return out;
+}
+
+/**
+ * Turbo task names from `turbo.json` (root and package-level; package keys
+ * may be `pkg#task`). Returns null when a turbo config exists but cannot be
+ * parsed (JSONC comments etc.) — then turbo tasks are never flagged, since
+ * the config we cannot read may define them.
+ */
+function collectTurboTasks(root: string, packages: Pkg[]): Set<string> | null {
+  const tasks = new Set<string>();
+  for (const pkg of packages) for (const t of pkg.turboTasks) tasks.add(t);
+  const dirs = new Set([root, ...packages.map((p) => p.dir)]);
+  for (const dir of dirs) {
+    for (const name of ["turbo.json", "turbo.jsonc"]) {
+      const path = join(dir, name);
+      if (!existsSync(path)) continue;
+      try {
+        const cfg = JSON.parse(readFileSync(path, "utf8")) as {
+          tasks?: Record<string, unknown>; pipeline?: Record<string, unknown>;
+        };
+        for (const key of [...Object.keys(cfg.tasks ?? {}), ...Object.keys(cfg.pipeline ?? {})])
+          tasks.add(key.includes("#") ? key.split("#").pop()! : key);
+      } catch { return null; }
+    }
+  }
+  return tasks;
+}
+
+interface NxProject { name?: string; dir: string; targets: Set<string>; }
+
+/**
+ * Nx projects from `project.json` files, plus workspace-level facts from
+ * `nx.json`: `targetDefaults` keys name real targets, while `plugins`
+ * infer targets we cannot enumerate — with plugins present, an unknown
+ * target is never flagged (inferred targets are exactly where a linter
+ * would false-positive). Unparseable nx.json is treated the same way.
+ */
+function collectNx(root: string): { projects: NxProject[]; knownTargets: Set<string>; hasPlugins: boolean } {
+  const projects: NxProject[] = [];
+  const walk = (dir: string, depth: number): void => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    if (entries.some((e) => e.name === "project.json")) {
+      try {
+        const cfg = JSON.parse(readFileSync(join(dir, "project.json"), "utf8")) as {
+          name?: string; targets?: Record<string, unknown>;
+        };
+        projects.push({ name: cfg.name, dir, targets: new Set(Object.keys(cfg.targets ?? {})) });
+      } catch { /* unparseable project config: its targets stay unknown, never guessed */ }
+    }
+    if (depth >= 6) return;
+    for (const e of entries) {
+      if (SKIP_DIRS.has(e.name)) continue;
+      if (e.isDirectory()) walk(join(dir, e.name), depth + 1);
+    }
+  };
+  walk(root, 0);
+  const knownTargets = new Set<string>();
+  let hasPlugins = false;
+  const nxJson = join(root, "nx.json");
+  if (existsSync(nxJson)) {
+    try {
+      const cfg = JSON.parse(readFileSync(nxJson, "utf8")) as {
+        targetDefaults?: Record<string, unknown>; plugins?: unknown[];
+      };
+      for (const t of Object.keys(cfg.targetDefaults ?? {})) knownTargets.add(t);
+      hasPlugins = Array.isArray(cfg.plugins) && cfg.plugins.length > 0;
+    } catch { hasPlugins = true; }
+  }
+  return { projects, knownTargets, hasPlugins };
 }
 
 /** Nearest package.json at or above `dir`, not escaping `root`. */
@@ -859,6 +1043,10 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
   const ignoredRef = (value: string): boolean =>
     (config.ignoreReferences ?? []).some((x) => x === value || x === `script:${value}`);
 
+  // Lazily collected task-runner facts (only repos that reference them pay).
+  let turboTasks: Set<string> | null | undefined;
+  let nxInfo: ReturnType<typeof collectNx> | undefined;
+
   const scriptExists = (ref: Reference, ruleDir: string): boolean | null => {
     // Returns null when the reference cannot be resolved confidently (never flag).
     const scope = ref.scope ?? { type: "default" as const };
@@ -868,6 +1056,38 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
       // Run-less form (`pnpm tsx`) may invoke a dependency binary, not a script.
       return real.some((p) => p.scripts.has(ref.value) || (ref.runless && p.bins.has(ref.value)));
     };
+    if (ref.runner === "turbo") {
+      turboTasks ??= collectTurboTasks(root, packages);
+      if (turboTasks === null) return null; // unreadable turbo config may define it
+      if (turboTasks.has(ref.value)) return true;
+      // Otherwise the task must be a package script in scope: every package
+      // for `turbo run x`, exactly the filtered ones for `--filter`.
+      if (scope.type === "package") {
+        const names = scope.targets ?? [scope.target];
+        const matched = packages.filter((p) => p.name !== undefined && names.some((n) =>
+          p.name === n || n.replace(/^\.\.\./, "").replace(/\^?\.\.\.$/, "") === p.name));
+        return matched.length ? has(matched) : null; // unknown filter selector: do not guess
+      }
+      return has(packages);
+    }
+    if (ref.runner === "nx") {
+      nxInfo ??= collectNx(root);
+      if (nxInfo.knownTargets.has(ref.value)) return true;
+      const projectTargets = (names: string[] | null): boolean | null => {
+        const projs = nxInfo!.projects.filter((p) => names === null || (p.name !== undefined && names.includes(p.name)));
+        const pkgs = packages.filter((p) => names === null || (p.name !== undefined && names.includes(p.name)));
+        if (!projs.length && !pkgs.length) return null; // unknown project: do not guess
+        const found = projs.some((p) => p.targets.has(ref.value)) ||
+          pkgs.some((p) => p.nxTargets.has(ref.value) || p.scripts.has(ref.value));
+        if (found) return true;
+        // Nx plugins infer targets (build/test/lint from config files);
+        // an unlisted target may be inferred, so never flag it then.
+        return nxInfo!.hasPlugins ? null : false;
+      };
+      return scope.type === "package"
+        ? projectTargets(scope.targets ?? [scope.target])
+        : projectTargets(null);
+    }
     switch (scope.type) {
       case "fanout": return has(packages);
       case "package": {
@@ -952,7 +1172,12 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
         if (sev === "off") continue;
         if (scriptExists(ref, dirname(file)) === false)
           diagnostics.push({ file: rel, line: ref.line, rule, severity: sev,
-            message: `Script "${ref.value}" is not defined in the relevant package.json`, reference: ref.value });
+            message: ref.runner === "turbo"
+              ? `Turbo task "${ref.value}" is not defined in turbo.json or any in-scope package.json scripts`
+              : ref.runner === "nx"
+                ? `Nx target "${ref.value}" is not defined in the relevant project.json / package.json`
+                : `Script "${ref.value}" is not defined in the relevant package.json`,
+            reference: ref.value });
       } else {
         if (matchesAny(config.ignorePaths, ref.value)) continue;
         if (ownSlug && ref.value === ownSlug) continue; // `vercel/next.js` naming this repo

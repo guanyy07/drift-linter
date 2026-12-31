@@ -824,3 +824,79 @@ test("quoted Markdown syntax in code spans is an example, not a reference", () =
     ["missing-path", "app/[id]/missing.tsx"],
   ]);
 });
+
+// ---------------------------------------------------------- task runners
+
+test("turbo tasks resolve via turbo.json and package scripts; unknown tasks are flagged", () => {
+  const root = fixture(); // root scripts: build, test
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@acme/web", scripts: { dev: "vite" } }));
+  writeFileSync(join(root, "turbo.json"),
+    JSON.stringify({ tasks: { build: {}, "codegen": {}, "@acme/web#dev": {} } }));
+  writeFileSync(join(root, "AGENTS.md"), [
+    "Build all: `turbo run build codegen`. Dev: `turbo dev --filter=@acme/web`.",
+    "Also `npx turbo run test --parallel` and `turbo watch dev`.",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  writeFileSync(join(root, "AGENTS.md"),
+    "Deploy: `turbo run deploy`. Filtered: `turbo run build --filter=@acme/web`.");
+  const r = lintRepo(root);
+  // `deploy` is defined nowhere; `build` exists in turbo.json so the
+  // filtered form resolves through the task definition too.
+  assert.deepEqual(r.diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "deploy"]]);
+  assert.match(r.diagnostics[0].message, /Turbo task "deploy"/);
+});
+
+test("turbo: unreadable config and unknown filters are never flagged; pass-through args are not tasks", () => {
+  const root = fixture();
+  writeFileSync(join(root, "turbo.json"), "{ // jsonc comment\n  \"tasks\": {} }");
+  writeFileSync(join(root, "AGENTS.md"),
+    "`turbo run anything` and `turbo run build -- --watch` and `turbo prune --docker`.");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // Prose shorthand is not a command; the run form in prose still counts.
+  const refs = extractReferences("turbo build is fast\nturbo run deploy");
+  assert.deepEqual(refs.map((r) => [r.value, r.runner]), [["deploy", "turbo"]]);
+});
+
+test("nx targets resolve via project.json and package nx.targets; unknown targets are flagged", () => {
+  const root = fixture();
+  mkdirSync(join(root, "apps/web"), { recursive: true });
+  writeFileSync(join(root, "apps/web/project.json"),
+    JSON.stringify({ name: "web", targets: { build: {}, serve: {} } }));
+  mkdirSync(join(root, "libs/api"), { recursive: true });
+  writeFileSync(join(root, "libs/api/package.json"), JSON.stringify({
+    name: "@acme/api", scripts: { start: "node ." },
+    nx: { targets: { e2e: {} } },
+  }));
+  writeFileSync(join(root, "nx.json"), JSON.stringify({ targetDefaults: { lint: {} } }));
+  writeFileSync(join(root, "AGENTS.md"), [
+    "`nx run web:build` `nx serve web` `nx run-many -t lint,e2e`",
+    "`nx affected --target=build` `pnpm exec nx run @acme/api:start:prod`",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  writeFileSync(join(root, "AGENTS.md"), "`nx run web:deploy` and `nx run-many -t publish`");
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "deploy"], ["missing-script", "publish"]]);
+  assert.match(r.diagnostics[0].message, /Nx target "deploy"/);
+});
+
+test("nx: plugin-inferred targets and unknown projects are never flagged", () => {
+  const root = fixture();
+  mkdirSync(join(root, "apps/web"), { recursive: true });
+  writeFileSync(join(root, "apps/web/project.json"),
+    JSON.stringify({ name: "web", targets: { build: {} } }));
+  writeFileSync(join(root, "nx.json"),
+    JSON.stringify({ plugins: [{ plugin: "@nx/vite/plugin" }] }));
+  writeFileSync(join(root, "AGENTS.md"),
+    "`nx run web:test` (inferred by the vite plugin) and `nx run ghost:build`.");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // Without plugins, a known project's missing target is flagged, but an
+  // unknown project still is not guessed at.
+  writeFileSync(join(root, "nx.json"), "{}");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => d.reference), ["test"]);
+  writeFileSync(join(root, "AGENTS.md"), "`nx run ghost:build`.");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+});
