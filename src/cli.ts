@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  COMPILE_TARGETS, ConfigError, applyBaseline, applyChangedOnly, buildBaseline, compileRules,
-  formatSarif, formatText, lintRepo, parseBaseline, serializeBaseline,
+  COMPILE_TARGETS, ConfigError, applyBaseline, applyChangedOnly, applyFixes, buildBaseline,
+  compileRules, formatSarif, formatText, lintRepo, parseBaseline, parseGitRenames,
+  serializeBaseline,
 } from "./index.js";
 
 // Single source of truth: package.json (a hardcoded copy would itself drift).
@@ -34,6 +35,10 @@ Lint options:
                           changed vs HEAD, incl. staged/unstaged/untracked)
   --since <ref>           Like --changed-only, but the change is
                           <ref>...HEAD plus the working tree (PR mode)
+  --fix                   Rewrite references git history proves were
+                          renamed (unambiguous 1:1 renames only; heuristic
+                          "moved?" suggestions are never auto-applied),
+                          then re-lint and report what remains
 
 Compile options:
   --out <dir>             Output directory (default: .)
@@ -63,7 +68,7 @@ interface Parsed {
   flags: Map<string, string | true>;
 }
 const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline", "--since"]);
-const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--update-baseline", "--no-baseline", "--changed-only", "--help", "-h", "--version", "-v"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -179,6 +184,46 @@ function gitChangedFiles(root: string, since: string | undefined): string[] {
   return [...files];
 }
 
+/**
+ * Git-recorded renames (old -> current, relative to `root`) for dead-path
+ * suggestions and --fix. Collected only when a dead path was found, so
+ * clean repos never pay for `git log`. Working-tree renames (staged
+ * `git mv`) outrank history; history is bounded to the newest 1000
+ * commits with a timeout — on any git failure this degrades to "no
+ * renames" (heuristic suggestions still work), never a lint failure.
+ */
+function collectGitRenames(root: string): Map<string, string> {
+  const git = (args: string[], timeout?: number): string =>
+    execFileSync("git", ["-C", root, ...args],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+        maxBuffer: 32 * 1024 * 1024, ...(timeout ? { timeout } : {}) });
+  let prefix: string;
+  try { prefix = git(["rev-parse", "--show-prefix"]).trim(); }
+  catch { return new Map(); } // not a git repo: heuristics only
+  const lines: string[] = [];
+  let hasHead = true;
+  try { execFileSync("git", ["-C", root, "rev-parse", "--verify", "-q", "HEAD"],
+    { stdio: "ignore" }); } catch { hasHead = false; }
+  try {
+    lines.push(...git(["diff", ...(hasHead ? ["HEAD"] : ["--cached"]),
+      "--name-status", "-M", "--diff-filter=R"]).split("\n"));
+  } catch { /* working-tree renames are best-effort */ }
+  if (hasHead) {
+    try {
+      lines.push(...git(["log", "-n", "1000", "--diff-filter=R", "-M",
+        "--name-status", "--format="], 10_000).split("\n"));
+    } catch { /* timeout / shallow oddities: no history renames */ }
+  }
+  const renames = new Map<string, string>();
+  for (const [oldPath, newPath] of parseGitRenames(lines)) {
+    if (prefix) {
+      if (!oldPath.startsWith(prefix) || !newPath.startsWith(prefix)) continue;
+      renames.set(oldPath.slice(prefix.length), newPath.slice(prefix.length));
+    } else renames.set(oldPath, newPath);
+  }
+  return renames;
+}
+
 function main(): number {
   let parsed: Parsed;
   try { parsed = parseArgs(process.argv.slice(2)); }
@@ -204,7 +249,32 @@ function main(): number {
     if (!existsSync(root)) throw new UsageError(`path does not exist: ${root}`);
     if (flags.has("--json") && flags.has("--sarif"))
       throw new UsageError("--json and --sarif are mutually exclusive");
-    const full = lintRepo(root, { configPath: flags.get("--config") as string | undefined });
+    const configPath = flags.get("--config") as string | undefined;
+    let full = lintRepo(root, { configPath });
+    // Dead paths get rename suggestions: only then is git history worth
+    // reading. Re-lint with the rename map so diagnostics carry the
+    // git-confirmed target (and a fix) where one exists.
+    let renames = new Map<string, string>();
+    if (full.diagnostics.some((d) => d.rule === "dead-link" || d.rule === "missing-path")) {
+      renames = collectGitRenames(root);
+      if (renames.size) full = lintRepo(root, { configPath, renames });
+    }
+    if (flags.has("--fix")) {
+      if (flags.has("--update-baseline") || flags.has("--changed-only") ||
+          flags.has("--since") || flags.has("--json") || flags.has("--sarif"))
+        throw new UsageError("--fix cannot combine with --update-baseline/--changed-only/--since/--json/--sarif");
+      const outcome = applyFixes(resolve(root), full);
+      for (const f of outcome.applied)
+        console.log(`fixed ${f.file}:${f.line}  ${f.from} -> ${f.to}` +
+          (f.replacements > 1 ? ` (${f.replacements} occurrences)` : ""));
+      for (const f of outcome.skipped)
+        console.log(`fix skipped ${f.file}:${f.line}  ${f.from} (${f.reason})`);
+      if (!outcome.applied.length && !outcome.skipped.length)
+        console.log("drift-linter --fix: no git-confirmed renames to apply " +
+          "(heuristic \"moved?\" suggestions are never auto-applied)");
+      if (outcome.applied.length)
+        full = lintRepo(root, { configPath, renames });
+    }
     // Baseline ratchet: known drift does not fail CI, new drift does,
     // and fixed entries surface as stale so the baseline only shrinks.
     const baselinePath = (flags.get("--baseline") as string | undefined) ??

@@ -255,6 +255,40 @@ gains a `changedOnly: {changedFiles, hidden}` summary. In the GitHub
 Action, pass `since: ${{ github.event.pull_request.base.sha }}` with
 `actions/checkout` at `fetch-depth: 0`.
 
+## When a referenced file moved (rename suggestions + `--fix`)
+
+A dead path is far more actionable when it says where the file went.
+When a reference is dead, drift-linter looks for exactly one candidate,
+strongest evidence first:
+
+1. **Git-recorded rename** — `git log`/`git diff -M` shows
+   `src/old.ts -> src/new.ts` (chains resolve, the newest rename of a
+   recreated path wins, a unanimously renamed directory carries the
+   files under it). The diagnostic says so, JSON/SARIF carry
+   `suggestion`/`suggestionSource`/`fix`, and `--fix` rewrites it:
+
+   ```sh
+   npx drift-linter --fix   # fixed AGENTS.md:3  src/old.ts -> src/new.ts
+   ```
+
+2. **Moved-file heuristic** — exactly one non-fixture file in the repo
+   has that basename: `a file with that name exists at "ui/widget.ts"
+   (moved?)`. Suggestion only.
+3. **Same-stem heuristic** — cited `src/widget.js`, on disk
+   `src/widget.ts` in the same directory. Suggestion only.
+
+Ambiguity means silence, not a guess list: two same-name files, a
+generic name (`index.ts`, `README.md`, …), or a rename target that was
+itself later deleted produce no suggestion. `--fix` is deliberately
+narrow — only git-confirmed 1:1 renames, only the diagnostic's own
+line, only whole-path occurrences (`src/old.ts.bak` is untouched),
+symlinked rule files refused, heuristic suggestions never applied —
+and it re-lints afterwards so the exit code reflects what remains.
+Git history is read only when a dead path was found (newest 1000
+commits, bounded), so clean repos never pay for it; outside a git repo
+the heuristics still work. Library: `lintRepo(root, { renames })`,
+`parseGitRenames`, `applyFixes`.
+
 ## CI usage
 
 Plain step:
@@ -408,7 +442,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 
 ## Roadmap
 
-- [ ] Git-aware rename detection: suggest the replacement path for a dead
+- [x] Git-aware rename detection: suggest the replacement path for a dead
       reference, with a safe `--fix` for unambiguous 1:1 renames
 - [x] `--changed-only` / `--since <ref>` and baseline mode for incremental adoption
 - [x] Task-runner awareness (`turbo`, `nx`)

@@ -11,6 +11,10 @@ function syntheticRepo(fileCount, refCount) {
   const root = mkdtempSync(join(tmpdir(), "drift-bench-"));
   writeFileSync(join(root, "package.json"),
     JSON.stringify({ name: "bench", scripts: { build: "tsc", test: "node --test" } }));
+  // The synthetic rule file is long by construction; the token budget
+  // is not what this bench measures.
+  writeFileSync(join(root, ".drift-linter.json"),
+    JSON.stringify({ maxRuleFileTokens: 0 }));
   const dirs = 50;
   for (let d = 0; d < dirs; d++) mkdirSync(join(root, `src/pkg${d}`), { recursive: true });
   for (let i = 0; i < fileCount; i++)

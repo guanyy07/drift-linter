@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Git-aware rename detection + safe `--fix`: a dead reference now names
+  where the file went when that is unambiguous — git-recorded renames
+  (chains resolved, newest rename of a recreated path wins, unanimous
+  directory renames carry their files; collected by the CLI only when a
+  dead path exists, newest 1000 commits, degrading silently outside git)
+  carry `suggestion`/`suggestionSource`/`fix` in JSON and SARIF
+  properties. `--fix` rewrites only git-confirmed 1:1 renames, only on
+  the diagnostic's line, only whole-path occurrences, refuses symlinked
+  rule files and stale results, then re-lints. Heuristic tiers — a
+  unique same-basename file ("moved?") and a same-directory same-stem
+  file (`widget.js` cited, `widget.ts` on disk) — suggest but never
+  auto-fix; ambiguity, generic basenames and deleted rename targets
+  stay silent. Library: `lintRepo(root, { renames })`,
+  `parseGitRenames`, `applyFixes`.
+
 - Changed-only mode for incremental adoption: `--changed-only` reports
   only drift the current change could have caused (rule file changed,
   referenced path deleted/renamed — renames contribute both sides,

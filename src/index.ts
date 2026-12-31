@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 export type Severity = "error" | "warn";
@@ -10,6 +10,22 @@ export type RuleId =
 export interface Diagnostic {
   file: string; line: number; rule: RuleId; severity: Severity;
   message: string; reference: string;
+  /**
+   * Repo-relative path the dead reference probably moved to, when that is
+   * unambiguous: a git-recorded rename, a unanimously renamed directory,
+   * a unique same-name file, or a same-stem file in the same directory.
+   * Absent when there is no single candidate — never a guess list.
+   */
+  suggestion?: string;
+  /** How `suggestion` was established. Only `git-rename` is fixable. */
+  suggestionSource?: "git-rename" | "moved-file" | "same-stem";
+  /**
+   * Exact replacement text for `reference` as written, present only for
+   * git-confirmed 1:1 renames. `applyFixes` (CLI `--fix`) rewrites just
+   * this reference on just this line; heuristic suggestions never carry
+   * a fix, so `--fix` cannot act on a guess.
+   */
+  fix?: string;
 }
 export interface LintResult { diagnostics: Diagnostic[]; filesChecked: number; }
 
@@ -45,6 +61,14 @@ export interface LintOptions {
   config?: DriftConfig;
   /** Explicit config file path. Default: `<root>/.drift-linter.json` when present. */
   configPath?: string;
+  /**
+   * Git-recorded renames, old repo-relative path -> current repo-relative
+   * path (see `parseGitRenames`). The library itself never shells out to
+   * git; the CLI collects these only when a dead path was found. Without
+   * them, suggestions fall back to unambiguous moved-file heuristics and
+   * nothing is auto-fixable.
+   */
+  renames?: ReadonlyMap<string, string> | Record<string, string>;
 }
 
 export class ConfigError extends Error {}
@@ -1004,14 +1028,29 @@ function nearestPkg(root: string, dir: string, cache?: PkgCache): Pkg | null {
  * a test fixture with the same suffix.
  */
 const FIXTURE_SEGMENTS = new Set(["__fixtures__", "__snapshots__", "fixtures"]);
-function buildSuffixIndex(root: string): Map<string, number> {
+
+interface PathIndex {
+  suffix: Map<string, number>;
+  /** Every repo-relative path seen (files and directories). */
+  paths: Set<string>;
+  /** True when the inventory hit its cap: moved-file heuristics disable. */
+  truncated: boolean;
+}
+
+function buildPathIndex(root: string): PathIndex {
   const index = new Map<string, number>(); // suffix -> 1 = real path, 2 = fixture path
+  const paths = new Set<string>();
+  let truncated = false;
   const seen = new Set<string>();
   // Bound memory on huge monorepos: past the cap, new suffixes are not
   // indexed (missing-path may warn where it would have passed — it is
   // warn-only; dead-link checks are exact and unaffected).
   const MAX_INDEX_ENTRIES = 2_000_000;
   const add = (rel: string): void => {
+    // The full-path inventory feeds rename suggestions; cap it well below
+    // the suffix cap and mark truncation so heuristics fail silent, not wrong.
+    if (paths.size < 300_000) paths.add(rel);
+    else truncated = true;
     if (index.size >= MAX_INDEX_ENTRIES) return;
     const segs = rel.split("/");
     const flag = segs.some((s) => FIXTURE_SEGMENTS.has(s)) ? 2 : 1;
@@ -1040,7 +1079,82 @@ function buildSuffixIndex(root: string): Map<string, number> {
     }
   };
   walk(root);
-  return index;
+  return { suffix: index, paths, truncated };
+}
+
+// ------------------------------------------------------- rename suggestions
+//
+// A dead reference is far more actionable when it says where the file
+// went. Three evidence tiers, strongest first, and only ever ONE
+// candidate — ambiguity means silence, not a guess list:
+//   1. git-rename: git recorded old -> new (CLI collects, library parses).
+//      This is the only tier `--fix` may rewrite.
+//   2. moved-file: exactly one non-fixture file in the repo has that
+//      basename. Suggestion only.
+//   3. same-stem: exactly one file in the same directory shares the stem
+//      (`foo.js` cited, `foo.ts` on disk). Suggestion only.
+
+/** Normalise to a clean repo-relative posix path, or null if it escapes. */
+function cleanRepoPath(p: string): string | null {
+  const parts: string[] = [];
+  for (const seg of p.replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(seg);
+  }
+  return parts.length ? parts.join("/") : null;
+}
+
+/**
+ * Parse `git log/diff --name-status -M` rename lines, newest first
+ * (working-tree renames before history), into old -> current path.
+ * Chains resolve through newer renames (`A->B` then `B->C` gives
+ * `A->C`); when a path was recreated and renamed again, the newest
+ * rename wins and older ones are ignored. Copies are not renames (the
+ * original still exists). Quoted paths (git quotes non-ASCII/control
+ * characters in this format) are skipped rather than misparsed.
+ */
+export function parseGitRenames(lines: Iterable<string>): Map<string, string> {
+  const renames = new Map<string, string>();
+  const resolveChain = (p: string): string => {
+    const seen = new Set<string>();
+    let cur = p;
+    while (renames.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = renames.get(cur)!;
+    }
+    return cur;
+  };
+  for (const line of lines) {
+    const m = /^R\d*\t([^\t]+)\t([^\t]+)$/.exec(line.trimEnd());
+    if (!m) continue;
+    if (m[1].startsWith('"') || m[2].startsWith('"')) continue;
+    const oldPath = cleanRepoPath(m[1]);
+    const newPath = cleanRepoPath(m[2]);
+    if (!oldPath || !newPath || oldPath === newPath) continue;
+    if (renames.has(oldPath)) continue; // newest rename of this path wins
+    const target = resolveChain(newPath);
+    if (target !== oldPath) renames.set(oldPath, target);
+  }
+  return renames;
+}
+
+/** Directory part of a repo-relative posix path ("" at the root). */
+function posixDir(p: string): string {
+  const i = p.lastIndexOf("/");
+  return i < 0 ? "" : p.slice(0, i);
+}
+
+/** Posix relative path from a repo-relative directory to a repo path. */
+function relativePosix(fromDir: string, target: string): string {
+  const from = fromDir ? fromDir.split("/") : [];
+  const to = target.split("/");
+  let common = 0;
+  while (common < from.length && common < to.length && from[common] === to[common])
+    common++;
+  return [...Array(from.length - common).fill(".."), ...to.slice(common)].join("/");
 }
 
 // ---------------------------------------------------------------- lint
@@ -1250,9 +1364,10 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
     }
   };
 
-  let suffixIndex: Map<string, number> | null = null;
+  let pathIndex: PathIndex | null = null;
+  const getPathIndex = (): PathIndex => (pathIndex ??= buildPathIndex(root));
   const existsSomewhere = (clean: string): boolean => {
-    suffixIndex ??= buildSuffixIndex(root);
+    const suffixIndex = getPathIndex().suffix;
     const wantFixture = clean.split("/").some((s) => FIXTURE_SEGMENTS.has(s));
     const variants = [clean];
     if (!PATH_EXT.test(clean)) {
@@ -1264,9 +1379,135 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
       // Docs cite the compiled name; the source is .ts (`workbench.desktop.main.js`).
       for (const ext of [".ts", ".tsx", ".mts"]) variants.push(clean.replace(/\.(js|mjs|cjs)$/, ext));
     return variants.some((v) => {
-      const flags = suffixIndex!.get(v) ?? 0;
+      const flags = suffixIndex.get(v) ?? 0;
       return wantFixture ? flags !== 0 : (flags & 1) !== 0;
     });
+  };
+
+  // Rename suggestions for dead references (see tiers above). The rename
+  // map is normalised once; directory renames are inferred only from a
+  // unanimous set of >= 2 same-basename file renames sharing old/new dirs.
+  const renameMap = new Map<string, string>();
+  if (options.renames) {
+    const entries = options.renames instanceof Map
+      ? options.renames.entries() : Object.entries(options.renames);
+    for (const [oldP, newP] of entries) {
+      const o = cleanRepoPath(oldP);
+      const n = cleanRepoPath(newP);
+      if (o && n && o !== n && !renameMap.has(o)) renameMap.set(o, n);
+    }
+  }
+  const dirRenames = new Map<string, string>();
+  {
+    const votes = new Map<string, Map<string, number>>();
+    for (const [o, n] of renameMap) {
+      if (basename(o) !== basename(n)) continue;
+      const od = posixDir(o);
+      const nd = posixDir(n);
+      if (!od || od === nd) continue;
+      const byNew = votes.get(od) ?? new Map<string, number>();
+      byNew.set(nd, (byNew.get(nd) ?? 0) + 1);
+      votes.set(od, byNew);
+    }
+    for (const [od, byNew] of votes)
+      if (byNew.size === 1) {
+        const [[nd, count]] = [...byNew];
+        if (count >= 2) dirRenames.set(od, nd);
+      }
+  }
+  const GENERIC_BASENAMES = new Set([
+    "index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs",
+    "main.ts", "main.js", "main.py", "main.go", "main.rs",
+    "readme.md", "package.json", "__init__.py", "mod.rs", "lib.rs",
+  ]);
+  // Lazily built basename / (dir, stem) indexes so each dead reference
+  // is a map lookup, not a full inventory scan.
+  let heuristicIndex: { byBasename: Map<string, string[]>; byDirStem: Map<string, string[]> } | null = null;
+  const getHeuristicIndex = () => {
+    if (heuristicIndex) return heuristicIndex;
+    const byBasename = new Map<string, string[]>();
+    const byDirStem = new Map<string, string[]>();
+    for (const p of getPathIndex().paths) {
+      if (p.split("/").some((seg) => FIXTURE_SEGMENTS.has(seg))) continue;
+      const base = basename(p);
+      byBasename.set(base, [...(byBasename.get(base) ?? []), p]);
+      const dot = base.lastIndexOf(".");
+      if (dot > 0) {
+        const key = `${posixDir(p)}\0${base.slice(0, dot)}`;
+        byDirStem.set(key, [...(byDirStem.get(key) ?? []), p]);
+      }
+    }
+    heuristicIndex = { byBasename, byDirStem };
+    return heuristicIndex;
+  };
+  interface Suggestion { target: string; source: NonNullable<Diagnostic["suggestionSource"]>; fix?: string }
+  const suggestionFor = (relFile: string, refValue: string): Suggestion | null => {
+    const ruleDir = posixDir(relFile);
+    const trailingSlash = refValue.endsWith("/") ? "/" : "";
+    // Candidate repo paths the reference may mean, with the style a fix
+    // must preserve: root-relative as written, or rule-file-relative.
+    const candidates: Array<{ path: string; style: "root" | "relative" }> = [];
+    const seenCand = new Set<string>();
+    const addCand = (path: string | null, style: "root" | "relative"): void => {
+      if (path && !seenCand.has(`${style}:${path}`)) {
+        seenCand.add(`${style}:${path}`);
+        candidates.push({ path, style });
+      }
+    };
+    if (/^(\.\/|\.\.\/)/.test(refValue)) {
+      addCand(cleanRepoPath(ruleDir ? `${ruleDir}/${refValue}` : refValue), "relative");
+    } else {
+      addCand(cleanRepoPath(refValue), "root");
+      if (ruleDir) addCand(cleanRepoPath(`${ruleDir}/${refValue}`), "relative");
+    }
+    const fixText = (target: string, style: "root" | "relative"): string => {
+      if (style === "root") return target + trailingSlash;
+      const rel = relativePosix(ruleDir, target);
+      const prefix = refValue.startsWith("./") && !rel.startsWith("..") ? "./" : "";
+      return prefix + rel + trailingSlash;
+    };
+    const targetExists = (t: string): boolean => existsSync(join(root, t));
+
+    // Tier 1: git-recorded rename (exact file, or unanimous directory).
+    for (const cand of candidates) {
+      const direct = renameMap.get(cand.path);
+      if (direct && targetExists(direct))
+        return { target: direct, source: "git-rename", fix: fixText(direct, cand.style) };
+      for (const [od, nd] of dirRenames) {
+        if (cand.path !== od && !cand.path.startsWith(od + "/")) continue;
+        const target = nd + cand.path.slice(od.length);
+        if (targetExists(target))
+          return { target, source: "git-rename", fix: fixText(target, cand.style) };
+      }
+    }
+    // Heuristic tiers need a complete inventory; a truncated one could
+    // hide the second candidate that makes a guess ambiguous.
+    if (getPathIndex().truncated) return null;
+    const heuristics = getHeuristicIndex();
+    for (const cand of candidates) {
+      const base = basename(cand.path);
+      // Tier 2: unique same-basename file elsewhere (not generic names,
+      // not fixtures, and the reference must have a directory part —
+      // a bare `foo.ts` that exists nowhere is not evidence of a move).
+      if (cand.path.includes("/") && !GENERIC_BASENAMES.has(base.toLowerCase())) {
+        const matches = (heuristics.byBasename.get(base) ?? [])
+          .filter((p) => p !== cand.path);
+        if (matches.length === 1)
+          return { target: matches[0], source: "moved-file" };
+        if (matches.length > 1) continue;
+      }
+      // Tier 3: same directory, same stem, different extension.
+      const dot = base.lastIndexOf(".");
+      if (dot > 0) {
+        const stem = base.slice(0, dot);
+        const dir = posixDir(cand.path);
+        const matches = (heuristics.byDirStem.get(`${dir}\0${stem}`) ?? [])
+          .filter((p) => p !== cand.path);
+        if (matches.length === 1)
+          return { target: matches[0], source: "same-stem" };
+      }
+    }
+    return null;
   };
   const ownSlug = ownRepoSlug(root, rootPkg);
   const ruleContents: RuleContent[] = [];
@@ -1332,8 +1573,22 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
           const first = cleanNoSlash.split("/")[0];
           if (!existsSync(join(root, first))) continue;
         }
+        const suggestion = suggestionFor(rel, ref.value);
         diagnostics.push({ file: rel, line: ref.line, rule, severity: sev,
-          message: `Referenced path "${ref.value}" does not exist`, reference: ref.value });
+          message: `Referenced path "${ref.value}" does not exist` + (suggestion
+            ? suggestion.source === "git-rename"
+              ? ` — git history shows it moved to "${suggestion.target}" (run with --fix to update)`
+              : suggestion.source === "moved-file"
+                ? ` — a file with that name exists at "${suggestion.target}" (moved?)`
+                : ` — a same-stem file exists at "${suggestion.target}"`
+            : ""),
+          reference: ref.value,
+          ...(suggestion ? {
+            suggestion: suggestion.target,
+            suggestionSource: suggestion.source,
+            ...(suggestion.fix && suggestion.fix !== ref.value
+              ? { fix: suggestion.fix } : {}),
+          } : {}) });
       }
     }
   }
@@ -1462,6 +1717,121 @@ export function formatText(result: LintResult): string {
   return lines.join("\n");
 }
 
+// ------------------------------------------------------------------- fixes
+
+export interface AppliedFix {
+  file: string; line: number; from: string; to: string;
+  /** Occurrences rewritten on that line. */
+  replacements: number;
+}
+export interface SkippedFix {
+  file: string; line: number; from: string; reason: string;
+}
+export interface FixOutcome { applied: AppliedFix[]; skipped: SkippedFix[] }
+
+/**
+ * Rewrite git-confirmed renamed references in place (CLI `--fix`).
+ * Deliberately narrow, because it edits the user's rule files:
+ * - only diagnostics carrying `fix` (git-rename tier; heuristics never do);
+ * - only the diagnostic's own line, only whole-path occurrences of the
+ *   reference (a longer path merely containing it is untouched);
+ * - symlinked rule files are refused (the real file may live elsewhere),
+ *   as are paths escaping the root and lines that no longer contain the
+ *   reference (stale result — re-lint instead of guessing).
+ * Everything else in the file is byte-identical.
+ */
+export function applyFixes(rootInput: string, result: LintResult): FixOutcome {
+  const root = resolve(rootInput);
+  const applied: AppliedFix[] = [];
+  const skipped: SkippedFix[] = [];
+  const byFile = new Map<string, Diagnostic[]>();
+  const seen = new Set<string>();
+  for (const d of result.diagnostics) {
+    if (!d.fix || d.fix === d.reference) continue;
+    const key = `${d.file}\0${d.line}\0${d.reference}\0${d.fix}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    byFile.set(d.file, [...(byFile.get(d.file) ?? []), d]);
+  }
+  // Whole-path boundaries: `src/old.ts.bak` and `x/src/old.ts` contain
+  // the reference but are different paths; `src/old.ts.` (sentence end)
+  // and `src/old.ts:12` (line cite) are the reference itself.
+  const blocksBefore = (line: string, hit: number): boolean => {
+    if (hit === 0) return false;
+    const c = line[hit - 1];
+    if (/[A-Za-z0-9_/-]/.test(c)) return true;
+    return c === "." && hit > 1 && /[A-Za-z0-9_-]/.test(line[hit - 2]);
+  };
+  const blocksAfter = (line: string, end: number): boolean => {
+    if (end >= line.length) return false;
+    const c = line[end];
+    if (/[A-Za-z0-9_/-]/.test(c)) return true;
+    return c === "." && end + 1 < line.length && /[A-Za-z0-9_-]/.test(line[end + 1]);
+  };
+  for (const [file, diags] of byFile) {
+    const skipAll = (reason: string): void => {
+      for (const d of diags)
+        skipped.push({ file, line: d.line, from: d.reference, reason });
+    };
+    const clean = cleanRepoPath(file);
+    if (!clean || clean !== file.replace(/\\/g, "/")) {
+      skipAll("rule file path escapes the lint root");
+      continue;
+    }
+    const abs = join(root, clean);
+    let content: string;
+    try {
+      if (lstatSync(abs).isSymbolicLink()) {
+        skipAll("rule file is a symlink; fix the real file instead");
+        continue;
+      }
+      content = readFileSync(abs, "utf8");
+    } catch (e) {
+      skipAll(`cannot read rule file: ${(e as Error).message}`);
+      continue;
+    }
+    const lines = content.split("\n");
+    let changed = false;
+    for (const d of diags) {
+      const idx = d.line - 1;
+      if (idx < 0 || idx >= lines.length) {
+        skipped.push({ file, line: d.line, from: d.reference,
+          reason: "line is out of range (stale result; re-run the linter)" });
+        continue;
+      }
+      const line = lines[idx];
+      let out = "";
+      let replacements = 0;
+      let at = 0;
+      for (;;) {
+        const hit = line.indexOf(d.reference, at);
+        if (hit < 0) break;
+        if (blocksBefore(line, hit) || blocksAfter(line, hit + d.reference.length)) {
+          out += line.slice(at, hit + 1);
+          at = hit + 1;
+          continue;
+        }
+        out += line.slice(at, hit) + d.fix;
+        at = hit + d.reference.length;
+        replacements++;
+      }
+      out += line.slice(at);
+      if (!replacements) {
+        skipped.push({ file, line: d.line, from: d.reference,
+          reason: "reference no longer on that line (stale result; re-run the linter)" });
+        continue;
+      }
+      lines[idx] = out;
+      changed = true;
+      applied.push({ file, line: d.line, from: d.reference, to: d.fix!, replacements });
+    }
+    if (changed) writeFileSync(abs, lines.join("\n"));
+  }
+  applied.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  skipped.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  return { applied, skipped };
+}
+
 const RULE_METADATA: Record<RuleId, { name: string; short: string; help: string }> = {
   "dead-link": { name: "DeadLink", short: "Markdown link target does not exist", help: "Fix the link target or remove the link; relative links are resolved against the rule file and the repo root." },
   "missing-script": { name: "MissingScript", short: "Referenced package script is not defined", help: "Define the script in the relevant package.json or update the rule file to the renamed script." },
@@ -1505,6 +1875,10 @@ export function formatSarif(result: LintResult, options: { version?: string } = 
           artifactLocation: { uri: d.file },
           region: { startLine: Math.max(1, d.line) },
         } }],
+        ...(d.suggestion ? { properties: {
+          suggestion: d.suggestion, suggestionSource: d.suggestionSource,
+          ...(d.fix ? { fix: d.fix } : {}),
+        } } : {}),
         partialFingerprints: {
           "drift-linter/v1": createHash("sha256")
             .update(`${d.file}\0${d.line}\0${d.rule}\0${d.reference}`).digest("hex").slice(0, 16),
