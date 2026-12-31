@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Markdown links with single-quoted or parenthesised titles, and
   reference-style link definitions (`[label]: docs/guide.md`), are now
   checked as `dead-link` (footnote definitions are not).
+- False-positive regression corpus: a realistic clean monorepo (workspace
+  commands, badges, mailto/anchor/site-absolute links, home/env paths,
+  globs, diff fences, frontmatter, tables, reference links) must yield
+  zero diagnostics. Per review conclusion, this project grows by
+  false-positive regression coverage rather than new rules.
 - Link destinations with balanced parentheses (`docs/file(1).md`),
   percent-encoding (`docs/Getting%20Started.md`), angle-bracket spaces
   (`<docs/my file.md>`) and HTML `<a href>` anchors are resolved correctly

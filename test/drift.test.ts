@@ -543,3 +543,92 @@ test("AGENTS.override.md is discovered; file root and unreadable file do not cra
   symlinkSync(join(root, "no-such-target.md"), join(root, "CLAUDE.md"));
   assert.equal(lintRepo(root).filesChecked, 1);
 });
+
+test("false-positive regression: realistic clean monorepo yields zero diagnostics", () => {
+  // Per the multi-AI review conclusion: drift-linter grows by false-positive
+  // regression coverage, not by new rules. This corpus packs the legit
+  // patterns real rule files contain; every one must stay silent.
+  const root = mkdtempSync(join(tmpdir(), "drift-fp-"));
+  const write = (rel: string, content: string) => {
+    mkdirSync(join(root, dirname(rel)), { recursive: true });
+    writeFileSync(join(root, rel), content);
+  };
+  write("package.json", JSON.stringify({
+    name: "root",
+    scripts: { build: "tsc", test: "node --test", lint: "eslint .", dev: "vite", "build:prod": "tsc -p tsconfig.prod.json" },
+  }));
+  write("packages/web/package.json", JSON.stringify({ name: "@acme/web", scripts: { build: "vite build", dev: "vite", test: "vitest" } }));
+  write("packages/api/package.json", JSON.stringify({ name: "@acme/api", scripts: { build: "tsc", start: "node dist/index.js" } }));
+  for (const f of ["src/index.ts", "src/components/Button.tsx", "docs/guide.md",
+    "docs/architecture.md", "scripts/setup.sh", "config/local.example.json",
+    ".github/workflows/ci.yml", "packages/web/src/main.ts", "packages/api/src/index.ts"])
+    write(f, "x");
+  write(".cursor/rules/project.mdc", [
+    "---", "description: Project rules",
+    'globs: ["src/**/*.ts", "packages/*/src/**"]', "alwaysApply: true", "---",
+    "Entry is `src/index.ts`. Build with `npm run build:prod`.",
+  ].join("\n"));
+  write("packages/web/AGENTS.md", [
+    "# Web rules",
+    "Entry `src/main.ts`. Run `pnpm run build` and `pnpm test` here.",
+    "Shared guide: [guide](../../docs/guide.md).",
+  ].join("\n"));
+  write("AGENTS.md", [
+    "# Project rules",
+    "Entry point is `src/index.ts`; UI lives in `src/components/`.",
+    "See [the guide](docs/guide.md) and [architecture](docs/architecture.md#overview).",
+    "External docs: https://example.com/docs and [spec](https://example.com/spec.md).",
+    "Badge: ![CI](https://github.com/acme/repo/actions/workflows/ci.yml/badge.svg)",
+    "## Commands",
+    "- Build: `npm run build`, test: `npm test`, lint: `npm run lint`",
+    "- Web dev: `pnpm --filter @acme/web dev`",
+    "- API: `cd packages/api && npm start`",
+    "- One-off: `npx tsc --noEmit`, `node scripts/setup.sh`",
+    "- Env: `NODE_ENV=production npm run build`",
+    "- Watch: `npm run build -- --watch`",
+    "- Workspace: `yarn workspace @acme/web build`, `pnpm -r build`",
+    "- Prefix: `npm --prefix packages/api run build`",
+    "- Tools: `pnpm dlx eslint .`, `npm exec tsc`, `bun run build`",
+    "```bash",
+    "cd packages/web",
+    "pnpm run build",
+    "pnpm test",
+    "```",
+    "## Conventions",
+    "- Files use kebab-case.ts naming; components are PascalCase.tsx.",
+    "- Config example: `config/local.example.json`; copy to `config/local.json` (gitignored).",
+    "- Secrets go in `.env` / `.env.local`, never commit them.",
+    "- Build output lands in `dist/` and `packages/web/dist/`; do not edit.",
+    "- Routes look like `/api/users/:id`; imports like `next/link` and `@acme/web`.",
+    "- Versions: Node 20.x, TypeScript 5.5, see `package.json`.",
+    "- CI/CD runs on GitHub Actions; workflow is `.github/workflows/ci.yml`.",
+    "- Dates in changelogs use 2026/12/31 format.",
+    "- Git: `git checkout -b feat/new-thing`, compare against `origin/main`",
+    "- Actions: `actions/checkout@v4`, `actions/setup-node@v4`",
+    "- Other stacks: `make test`, `cargo test`, `python -m pytest`, `docker compose up`",
+    "- Contact [maintainer](mailto:dev@example.com), jump to [commands](#commands)",
+    "- Site-absolute [docs](/docs/guide.md) is served by the docs site.",
+    "- Home config: `~/.config/app/config.json`, `$HOME/.cache/app`, `%APPDATA%/app`",
+    "- Globs: `src/**/*.test.ts`, snapshots `**/*.snap`",
+    "- Imports: @docs/guide.md",
+    "- Code: `process.env.NODE_ENV`, `import.meta.url`",
+    "- Old location was ~~`src/old-entry.ts`~~ (moved).",
+    "- Reference style: [setup][setup-ref] and footnote.[^1]",
+    "",
+    "[setup-ref]: scripts/setup.sh",
+    "[^1]: See the guide for details.",
+    "",
+    "| Area | Path |",
+    "|---|---|",
+    "| Web | `packages/web/src/main.ts` |",
+    "| API | `packages/api/src/index.ts` |",
+    "",
+    "```diff",
+    "- old entry was `src/legacy.ts`, run `npm run legacy-build`",
+    "+ new entry is `src/index.ts`",
+    "```",
+  ].join("\n"));
+  const r = lintRepo(root);
+  assert.equal(r.filesChecked, 3);
+  assert.deepEqual(r.diagnostics, []);
+});
