@@ -432,6 +432,73 @@ function linkDestinations(text: string): string[] {
   return out;
 }
 
+interface CommentState { inComment: boolean }
+
+/**
+ * Blank out HTML comments on one line, threading multi-line comment state
+ * through `state`. Commented-out references are retired text, not drift —
+ * the same convention as strikethrough and `diff` removals. Comment
+ * markers inside a code span are literal (`` `<!--` `` documents the
+ * syntax, it does not open a comment), and the abrupt closings `<!-->` /
+ * `<!--->` / `--!>` must not swallow the rest of the file. An unterminated
+ * comment runs to end of file, as it does when rendered.
+ */
+function blankHtmlComments(text: string, state: CommentState): string {
+  let out = "";
+  let i = 0;
+  const escaped = (at: number): boolean => {
+    let n = 0;
+    while (at - n - 1 >= 0 && text[at - n - 1] === "\\") n++;
+    return n % 2 === 1;
+  };
+  while (i < text.length) {
+    if (state.inComment) {
+      const close = /--!?>/.exec(text.slice(i));
+      if (!close) return out + " ".repeat(text.length - i);
+      const end = i + close.index + close[0].length;
+      out += " ".repeat(end - i);
+      i = end;
+      state.inComment = false;
+      continue;
+    }
+    if (text.startsWith("<!--", i) && !escaped(i)) {
+      const abrupt = text.startsWith("<!-->", i) ? 5 : text.startsWith("<!--->", i) ? 6 : 0;
+      if (abrupt) { out += " ".repeat(abrupt); i += abrupt; continue; }
+      out += "    ";
+      i += 4;
+      state.inComment = true;
+      continue;
+    }
+    if (text[i] === "`" && !escaped(i)) {
+      // Copy a whole code span verbatim so comment markers inside it stay
+      // literal; an unmatched backtick run is prose, not a span.
+      let len = 0;
+      while (text[i + len] === "`") len++;
+      const closeAt = text.indexOf("`".repeat(len), i + len);
+      if (closeAt !== -1) {
+        out += text.slice(i, closeAt + len);
+        i = closeAt + len;
+        continue;
+      }
+    }
+    out += text[i];
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Text on `raw` where a `drift-ignore` marker counts: the whole line,
+ * unless the line starts inside a multi-line comment — then only what
+ * follows the comment's close (a marker buried in retired text must not
+ * suppress the next real line).
+ */
+function driftMarkerText(raw: string, startedInComment: boolean): string {
+  if (!startedInComment) return raw;
+  const close = /--!?>/.exec(raw);
+  return close ? raw.slice(close.index + close[0].length) : "";
+}
+
 export function extractReferences(content: string): Reference[] {
   const refs: Reference[] = [];
   const lines = stripFrontmatter(content).split("\n");
@@ -441,63 +508,54 @@ export function extractReferences(content: string): Reference[] {
   let fence: { char: string; len: number; lang: string } | null = null;
   let fenceCd: string | null = null;
   let ignoreNext = false;
+  const comments: CommentState = { inComment: false };
   lines.forEach((raw, i) => {
     const line = i + 1;
-    const fenceMatch = raw.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceMatch) {
-      const [, marker, info] = fenceMatch;
-      if (fence === null) {
-        // CommonMark: a backtick fence's info string cannot contain backticks.
-        if (!(marker[0] === "`" && info.includes("`"))) {
-          fence = { char: marker[0], len: marker.length, lang: info.trim().split(/\s+/)[0] ?? "" };
+    const startedInComment = comments.inComment;
+    // A fence marker inside a comment is retired text, not a fence; inside
+    // a fence, comment markers are literal code, not comments.
+    if (!startedInComment) {
+      const fenceMatch = raw.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+      if (fenceMatch) {
+        const [, marker, info] = fenceMatch;
+        if (fence === null) {
+          // CommonMark: a backtick fence's info string cannot contain backticks.
+          if (!(marker[0] === "`" && info.includes("`"))) {
+            fence = { char: marker[0], len: marker.length, lang: info.trim().split(/\s+/)[0] ?? "" };
+            fenceCd = null;
+            return;
+          }
+        } else if (marker[0] === fence.char && marker.length >= fence.len && info.trim() === "") {
+          fence = null;
           fenceCd = null;
           return;
         }
-      } else if (marker[0] === fence.char && marker.length >= fence.len && info.trim() === "") {
-        fence = null;
-        fenceCd = null;
-        return;
       }
     }
-    if (raw.includes("drift-ignore-next-line")) { ignoreNext = true; return; }
-    if (ignoreNext) { ignoreNext = false; return; }
-    if (raw.includes("drift-ignore")) return;
+    const markers = fence !== null ? raw : driftMarkerText(raw, startedInComment);
+    // Skipped lines still advance comment state: an ignored line may open
+    // a multi-line comment whose body must stay retired.
+    const skip = (): void => { if (fence === null) blankHtmlComments(raw, comments); };
+    if (markers.includes("drift-ignore-next-line")) { ignoreNext = true; skip(); return; }
+    if (ignoreNext) { ignoreNext = false; skip(); return; }
+    if (markers.includes("drift-ignore")) { skip(); return; }
     if (fence?.lang === "diff" && /^\s*-/.test(raw)) return; // removed lines describe the past
-    const text = raw.replace(/~~[^~]*~~/g, " ");       // strikethrough = explicitly deprecated
+    const uncommented = fence !== null ? raw : blankHtmlComments(raw, comments);
+    const text = uncommented.replace(/~~[^~]*~~/g, " "); // strikethrough = explicitly deprecated
     if (fence !== null) {
       fenceCd = extractScripts(text, line, true, refs, fenceCd);
       return;
     }
-    // Reference-style link definitions: `[label]: docs/guide.md "Title"`.
-    // Footnote definitions (`[^1]: ...`) are prose, not path references.
-    const refDef = text.match(/^\s{0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)/);
-    if (refDef) {
-      const v = normalizePathRef(refDef[1], { decode: true, allowSpace: refDef[1].startsWith("<") });
-      if (v) refs.push({ kind: "link", value: v, line });
-    }
-    // Markdown links (not images: badges/assets are not contract references).
-    // Destinations may contain balanced parentheses (`docs/file(1).md`),
-    // angle-bracket form with spaces (`<docs/my file.md>`), and an optional
-    // title — parse the destination instead of stopping at the first `)`.
-    for (const dest of linkDestinations(text)) {
-      const v = normalizePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
-      if (v) refs.push({ kind: "link", value: v, line });
-    }
-    // HTML anchors are links too (`<a href="docs/guide.md">`).
-    for (const m of text.matchAll(/<a\s[^>]*href\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
-      const v = normalizePathRef(m[1] ?? m[2], { decode: true, allowSpace: true });
-      if (v) refs.push({ kind: "link", value: v, line });
-    }
-    // @imports (Claude Code / Gemini CLI): @docs/foo.md, @./local.md
-    for (const m of text.matchAll(/(?:^|\s)@(\.?\.?\/[^\s`]+|[\p{L}\p{N}._-]+\/[^\s`]*\.[A-Za-z0-9]+)/gu)) {
-      const v = normalizePathRef(m[1]);
-      if (v) refs.push({ kind: "path", value: v, line });
-    }
-    // Code spans: scripts or paths. Blank them out before scanning prose.
-    // Code spans, including double-backtick spans used to quote code that
-    // itself contains backticks: `` `src/x.ts` ``.
+    // Code spans first, blanked out before scanning prose: link/anchor/
+    // @import syntax quoted in a code span (`` `[guide](docs/x.md)` ``)
+    // is an example of the syntax, not a reference. Code spans, including
+    // double-backtick spans used to quote code that itself contains
+    // backticks: `` `src/x.ts` ``.
     const prose = text.replace(/(`+)([^\n]+?)\1/g, (_whole, _ticks: string, inner: string) => {
       const v = inner.trim().replace(/^`+|`+$/g, "").trim();
+      // Quoted Markdown link/image syntax is an example, not a path
+      // (`app/[slug]/page.tsx` has brackets but no `](`, and stays checked).
+      if (/!?\[[^\]]*\]\(/.test(v)) return " ";
       const before = refs.length;
       extractScripts(v, line, true, refs);
       if (refs.length === before) {
@@ -506,6 +564,31 @@ export function extractReferences(content: string): Reference[] {
       }
       return " ";
     });
+    // Reference-style link definitions: `[label]: docs/guide.md "Title"`.
+    // Footnote definitions (`[^1]: ...`) are prose, not path references.
+    const refDef = prose.match(/^\s{0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)/);
+    if (refDef) {
+      const v = normalizePathRef(refDef[1], { decode: true, allowSpace: refDef[1].startsWith("<") });
+      if (v) refs.push({ kind: "link", value: v, line });
+    }
+    // Markdown links (not images: badges/assets are not contract references).
+    // Destinations may contain balanced parentheses (`docs/file(1).md`),
+    // angle-bracket form with spaces (`<docs/my file.md>`), and an optional
+    // title — parse the destination instead of stopping at the first `)`.
+    for (const dest of linkDestinations(prose)) {
+      const v = normalizePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
+      if (v) refs.push({ kind: "link", value: v, line });
+    }
+    // HTML anchors are links too (`<a href="docs/guide.md">`).
+    for (const m of prose.matchAll(/<a\s[^>]*href\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      const v = normalizePathRef(m[1] ?? m[2], { decode: true, allowSpace: true });
+      if (v) refs.push({ kind: "link", value: v, line });
+    }
+    // @imports (Claude Code / Gemini CLI): @docs/foo.md, @./local.md
+    for (const m of prose.matchAll(/(?:^|\s)@(\.?\.?\/[^\s`]+|[\p{L}\p{N}._-]+\/[^\s`]*\.[A-Za-z0-9]+)/gu)) {
+      const v = normalizePathRef(m[1]);
+      if (v) refs.push({ kind: "path", value: v, line });
+    }
     // Prose: only explicit `run` / targeted forms count as script references.
     extractScripts(prose, line, false, refs);
   });
@@ -702,13 +785,20 @@ function extractDirectives(content: string): Directives {
   const out: Directives = { pkgPositive: [], pkgNegative: [], required: new Map(), forbidden: new Map() };
   const lines = normalizeContent(content).split("\n");
   let fence: string | null = null;
+  const comments: CommentState = { inComment: false };
   lines.forEach((raw, i) => {
     const line = i + 1;
-    const fenceMatch = raw.match(/^\s*(```+|~~~+)/);
+    const startedInComment = comments.inComment;
+    const fenceMatch = startedInComment ? null : raw.match(/^\s*(```+|~~~+)/);
     if (fenceMatch) { fence = fence === null ? fenceMatch[1][0] : null; return; }
     if (fence !== null) return;
-    if (raw.includes("drift-ignore")) return;
-    const text = raw.replace(/~~[^~]*~~/g, " ");
+    // Commented-out directives are retired, not conflicts; a drift-ignore
+    // marker buried inside a multi-line comment does not count either.
+    if (driftMarkerText(raw, startedInComment).includes("drift-ignore")) {
+      blankHtmlComments(raw, comments);
+      return;
+    }
+    const text = blankHtmlComments(raw, comments).replace(/~~[^~]*~~/g, " ");
     const neg = text.match(/\b(?:never|do not|don't|must not|avoid|forbidden)\b[^.\n]{0,40}?\b(?:use\s+|using\s+)?(npm|pnpm|yarn|bun)\b/i);
     if (neg) out.pkgNegative.push({ line, value: neg[1].toLowerCase() });
     // Positive slot is independent: "Use pnpm. Never run npm test." carries

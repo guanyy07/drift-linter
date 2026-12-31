@@ -32,6 +32,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- HTML comments are retired text: commented-out links, paths, scripts and
+  directives (inline or multi-line, fences inside the comment included) are
+  no longer reported as drift or as `conflicting-directive` conflicts.
+  References after the comment closes are still checked, the abrupt
+  closings `<!-->` / `<!--->` / `--!>` do not swallow the rest of the file,
+  comment markers inside a code span stay literal, and a `drift-ignore`
+  marker buried in a multi-line comment no longer suppresses a real line.
+- Markdown link/image syntax quoted in a code span
+  (`` `[guide](docs/example.md)` ``, `` `<a href="docs/example.md">` ``,
+  `` `@docs/example.md` ``) is an example of the syntax, not a reference;
+  it was previously reported as a dead link (and a mangled missing path).
+  Bracketed real paths (`app/[slug]/page.tsx`) and real links with
+  code-span labels stay checked.
 - Non-ASCII paths (`docs/指南.md`, `docs/café.md`) are now checked like
   any other reference instead of being silently skipped as placeholders;
   only symbol/format characters (`worker-♫/`, emoji, zero-width) and

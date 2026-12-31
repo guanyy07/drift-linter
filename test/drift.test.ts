@@ -766,3 +766,61 @@ test("conflicting-directive: positive and negative slots on one line both count"
   assert.equal(conflicts.length, 1); // deduped per slot, not double-reported
   assert.match(conflicts[0].message, /pnpm|never use npm/);
 });
+
+test("HTML comments are retired text: commented refs and directives are not drift", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), [
+    "Use pnpm for everything. Entry: `src/index.ts`, build with `npm run build`.",
+    "<!-- old guide: [x](docs/deleted.md), run `npm run gone`, see `src/deleted.ts` -->",
+    "<!--",
+    "Retired block, fence and all:",
+    "```bash",
+    "npm run also-gone",
+    "```",
+    "[old](docs/also-deleted.md)",
+    "-->",
+    "<!-- previously: use npm here --> Use pnpm, same as above.",
+  ].join("\n"));
+  mkdirSync(join(root, "pkg"), { recursive: true });
+  writeFileSync(join(root, "pkg/AGENTS.md"),
+    "<!-- previously: use npm for this package -->\nUse pnpm here too.\n");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // Real references after a comment closes are still checked (no masking),
+  // including the abrupt HTML closings, and a drift-ignore marker buried
+  // inside a multi-line comment does not suppress the next real line.
+  const refs = extractReferences([
+    "<!-- retired --> [a](docs/gone-a.md)",
+    "<!--> [b](docs/gone-b.md)",
+    "<!---> [c](docs/gone-c.md)",
+    "<!-- retired --!> [d](docs/gone-d.md)",
+    "<!--",
+    "drift-ignore-next-line",
+    "-->",
+    "[e](docs/gone-e.md)",
+    "<!-- drift-ignore --> [f](docs/gone-f.md)",
+    "Open comments with `<!--`; this [g](docs/gone-g.md) is real.",
+  ].join("\n"));
+  assert.deepEqual(refs.map((r) => r.value),
+    ["docs/gone-a.md", "docs/gone-b.md", "docs/gone-c.md", "docs/gone-d.md", "docs/gone-e.md", "docs/gone-g.md"]);
+});
+
+test("quoted Markdown syntax in code spans is an example, not a reference", () => {
+  const root = fixture();
+  mkdirSync(join(root, "app/[slug]"), { recursive: true });
+  writeFileSync(join(root, "app/[slug]/page.tsx"), "export default function Page() {}");
+  writeFileSync(join(root, "AGENTS.md"), [
+    "Write links like `[guide](docs/example.md)`, images like `![alt](img/example.png)`,",
+    "anchors like `<a href=\"docs/example.md\">x</a>`, imports like `@docs/example.md`,",
+    "and definitions like `[label]: docs/example.md`.",
+    "The dynamic route is `app/[slug]/page.tsx`; entry is [`src/index.ts`](package.json).",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // Bracketed paths stay checked, and a real link with a code-span label
+  // still resolves its destination.
+  writeFileSync(join(root, "AGENTS.md"),
+    "Route `app/[id]/missing.tsx`, see [`src/index.ts`](docs/gone.md).");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]), [
+    ["dead-link", "docs/gone.md"],
+    ["missing-path", "app/[id]/missing.tsx"],
+  ]);
+});

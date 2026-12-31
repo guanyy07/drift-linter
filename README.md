@@ -143,7 +143,10 @@ member expressions (`process.env`), ellipsis placeholders (`it/...`,
 import specifiers and git refs (`next/link`, `origin/main`), `owner/repo`
 tokens (`actions/checkout`, and this repo's own slug from `package.json`
 repository / git origin), strikethrough text, removed lines in `diff`
-fences, and package-manager builtins (`npm ci`, `pnpm dlx`, ...). Prose like
+fences, HTML comments (commented-out references and directives are retired
+text), Markdown link/anchor syntax quoted in a code span
+(`` `[guide](docs/x.md)` `` is an example, not a link), and package-manager
+builtins (`npm ci`, `pnpm dlx`, ...). Prose like
 "yarn is great" is not a script reference. Symlinked rule files
 (`CLAUDE.md -> AGENTS.md`) are checked once.
 
