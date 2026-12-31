@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -274,6 +274,107 @@ test("monorepo: fan-out commands check every workspace package", () => {
   writeFileSync(join(root, "AGENTS.md"),
     "`pnpm -r run dev`, `npm run start --workspaces`, `yarn workspaces run build`.");
   assert.deepEqual(lintRepo(root).diagnostics, []);
+});
+
+// ------------------------------------------------- real-corpus regressions
+// Patterns observed linting vercel/next.js, microsoft/vscode, facebook/react,
+// vercel/ai, sveltejs/svelte, cloudflare/workers-sdk, anthropics/claude-code
+// and astral-sh/uv rule files against their real trees (2026-12-31).
+
+test("corpus: context-relative paths that exist somewhere in the repo pass", () => {
+  const root = fixture();
+  mkdirSync(join(root, "src/vs/workbench/browser"), { recursive: true });
+  mkdirSync(join(root, "packages/auth/src"), { recursive: true });
+  writeFileSync(join(root, "packages/auth/src/interface.ts"), "export {};");
+  writeFileSync(join(root, "packages/auth/src/generate-url.ts"), "export {};");
+  writeFileSync(join(root, "AGENTS.md"), [
+    "UI code lives in `vs/workbench/browser/`; entry is `interface.ts`.",
+    "Import via `./generate-url` (extensionless) or `src/index.js` (compiled name).",
+    "But `src/definitely-gone.ts` exists nowhere and must warn.",
+  ].join("\n"));
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["src/definitely-gone.ts"]);
+});
+
+test("corpus: fixture paths do not mask a deleted real file", () => {
+  const root = fixture();
+  mkdirSync(join(root, "test/fixtures"), { recursive: true });
+  writeFileSync(join(root, "test/fixtures/widget.ts"), "export {};");
+  writeFileSync(join(root, "AGENTS.md"),
+    "Real: `src/widget.ts`. Fixture: `test/fixtures/widget.ts`.");
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["src/widget.ts"]);
+});
+
+test("corpus: extension tokens, naming examples, process.env, generated dirs", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), [
+    "Tests use `.spec.ts` naming, NOT `.test.ts`; output is `.mjs`.",
+    "Files: `kebab-case.ts`, components `PascalCase.tsx`, hooks `camelCase.ts`.",
+    "Read config from `process.env`; caches in `.build/state.json`, `.search-index/`.",
+    "Bundle: `packages/next/dist/`, `wrangler-dist/cli.js`, `app/node_modules/next/docs/`.",
+    "Generated: `ThirdPartyNotices.generated.txt`. Ellipsis: `it/...` and `src/...`.",
+    "Unicode placeholder: `worker-♫/`.",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+});
+
+test("corpus: owner/repo, import specifiers and git refs are not paths", () => {
+  const root = fixture();
+  writeFileSync(join(root, "package.json"), JSON.stringify({
+    scripts: { build: "tsc" },
+    repository: { url: "git+https://github.com/acme/widgets.git" },
+  }));
+  mkdirSync(join(root, ".github/actions"), { recursive: true });
+  writeFileSync(join(root, "AGENTS.md"), [
+    "This is the `acme/widgets` repository; CI uses `actions/checkout`.",
+    "Import `next/link` and `react/jsx-runtime`; branch `origin/main`, `feat/my-thing`.",
+    "Owner: `acme-org/platform-team`. Platforms: `darwin/arm64`.",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+});
+
+test("corpus: links escaping the repo root are sibling checkouts, not drift", () => {
+  const root = fixture();
+  mkdirSync(join(root, ".github/instructions"), { recursive: true });
+  writeFileSync(join(root, ".github/instructions/a.instructions.md"),
+    "See [sibling](../../../other-repo/docs/guide.md) and [typo](../../../src/index.ts).");
+  const r = lintRepo(root);
+  // Sibling link skipped; the one with an extra ../ pointing at a real file flags.
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["../../../src/index.ts"]);
+});
+
+test("corpus: package-level scripts documented at root resolve via workspace", () => {
+  const root = monorepo();
+  writeFileSync(join(root, "AGENTS.md"),
+    "Run from within a package: `pnpm dev`, `pnpm start`. Root: `pnpm run build`.");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // But a package's own rules are not masked by a sibling package's script.
+  writeFileSync(join(root, "packages/web/AGENTS.md"), "`pnpm run start` is api-only.");
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.reference), ["start"]);
+});
+
+test("corpus: run-less form may invoke a dependency binary, explicit run may not", () => {
+  const root = fixture();
+  writeFileSync(join(root, "package.json"), JSON.stringify({
+    scripts: { build: "tsc" },
+    devDependencies: { tsx: "^4.0.0", typescript: "^5.0.0", "@playwright/test": "^1.0.0" },
+  }));
+  writeFileSync(join(root, "AGENTS.md"),
+    "`pnpm tsx src/index.ts`, `pnpm tsc --noEmit`, `yarn playwright test`, `bun run src/index.ts`.");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  writeFileSync(join(root, "AGENTS.md"), "`pnpm run tsx` is not a script.");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => d.reference), ["tsx"]);
+});
+
+test("corpus: symlinked rule files are checked once", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), "See `src/gone.ts`.");
+  symlinkSync(join(root, "AGENTS.md"), join(root, "CLAUDE.md"));
+  const r = lintRepo(root);
+  assert.equal(r.filesChecked, 1);
+  assert.equal(r.diagnostics.length, 1);
 });
 
 // ---------------------------------------------------------------- CLI

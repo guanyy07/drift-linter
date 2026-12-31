@@ -1,6 +1,6 @@
 {
   "name": "drift-linter",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Lint AGENTS.md / CLAUDE.md / GEMINI.md / Cursor rules against the real repo: dead path references and missing package scripts. Compile one source rules file to every agent format.",
   "type": "module",
   "bin": {
@@ -17,13 +17,15 @@
   },
   "files": [
     "dist/src",
-    "action.yml"
+    "action.yml",
+    "CHANGELOG.md"
   ],
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test \"dist/test/*.test.js\"",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepare": "npm run build"
   },
   "engines": {
     "node": ">=20"
@@ -43,6 +45,17 @@
     "github-action"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/guanyy07/drift-linter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/guanyy07/drift-linter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/guanyy07/drift-linter/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "devDependencies": {
     "@types/node": "^20.14.0",
     "typescript": "^5.5.0"

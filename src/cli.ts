@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { COMPILE_TARGETS, ConfigError, compileRules, formatText, lintRepo } from "./index.js";
 
-const VERSION = "0.2.0";
+// Single source of truth: package.json (a hardcoded copy would itself drift).
+const VERSION = (JSON.parse(readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "../../package.json"), "utf8")) as { version: string }).version;
 const HELP = `drift-linter ${VERSION} — typecheck the contract between your agent rules and your repo
 
 Usage:

@@ -13,12 +13,16 @@ inputs:
     description: "Severity threshold that fails the job: error or warn"
     required: false
     default: "error"
-  version:
-    description: drift-linter version to run via npx (npm dist-tag or semver)
-    required: false
-    default: "latest"
 runs:
   using: composite
   steps:
+    # Built from the action's own source at the pinned ref: no npm publish
+    # (or registry availability) is required for the action to work.
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
     - shell: bash
-      run: npx --yes "drift-linter@${{ inputs.version }}" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}"
+      working-directory: ${{ github.action_path }}
+      run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
+    - shell: bash
+      run: node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}"

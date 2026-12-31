@@ -14,7 +14,7 @@ longer match reality; `fixed-repo/` is the same repo after fixing the drift.
 - use `scripts/setup-db.sh` and `docs/architecture.md` — both were deleted.
 
 ```console
-$ npx drift-linter examples/drifted-repo
+$ drift-linter examples/drifted-repo
 AGENTS.md:4  error  missing-script  Script "bootstrap" is not defined in the relevant package.json
 AGENTS.md:10  error  missing-script  Script "test:unit" is not defined in the relevant package.json
 AGENTS.md:14  warn  missing-path  Referenced path "scripts/setup-db.sh" does not exist
@@ -36,6 +36,6 @@ and restores `scripts/setup-db.sh` and `docs/architecture.md` — fixing drift
 sometimes means fixing the rules, sometimes the repo:
 
 ```console
-$ npx drift-linter examples/fixed-repo
+$ drift-linter examples/fixed-repo
 drift-linter: OK (1 rule file(s) checked, no drift)
 ```

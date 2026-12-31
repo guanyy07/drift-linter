@@ -63,6 +63,15 @@ const GENERATED_SEGMENTS = new Set([
   "dist", "build", "coverage", ".next", ".nuxt", ".turbo", "out", "target",
   "node_modules", ".cache", "tmp", ".tmp", "vendor", "generated",
 ]);
+/** Generated segments anywhere in the path (`packages/next/dist/`, `app/node_modules/...`). */
+const GENERATED_ANYWHERE = new Set([
+  "dist", "node_modules", "coverage", ".next", ".nuxt", ".turbo", ".cache",
+]);
+/** Hidden directories that are normally committed; other dot-dirs are tool-generated/local (`.build/`, `.search-index/`). */
+const COMMITTED_DOT_DIRS = new Set([
+  ".github", ".cursor", ".claude", ".windsurf", ".continue", ".vscode",
+  ".changeset", ".husky", ".storybook", ".devcontainer", ".git",
+]);
 
 // ---------------------------------------------------------------- config
 
@@ -156,7 +165,14 @@ export function findRuleFiles(rootInput: string, config: DriftConfig = {}): stri
     }
   };
   walk(root);
-  return out.sort();
+  // `CLAUDE.md -> AGENTS.md` symlinks are common: check each real file once.
+  const byReal = new Map<string, string>();
+  for (const f of out.sort()) {
+    let real = f;
+    try { real = realpathSync(f); } catch { /* keep path */ }
+    if (!byReal.has(real)) byReal.set(real, f);
+  }
+  return [...byReal.values()].sort();
 }
 
 // ---------------------------------------------------------------- extraction
@@ -170,7 +186,10 @@ export function stripFrontmatter(content: string): string {
   return head.replace(/[^\n]/g, " ") + content.slice(end + 4);
 }
 
-const PATH_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|json|jsonc|md|mdc|yml|yaml|toml|py|go|rs|sh|bash|zsh|css|scss|html|txt|lock|cfg|ini|env|sql|proto|graphql|vue|svelte)$/i;
+// Note: no `env` — `process.env` is a member expression, not a file.
+const PATH_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|json|jsonc|md|mdc|yml|yaml|toml|py|go|rs|sh|bash|zsh|css|scss|html|txt|lock|cfg|ini|sql|proto|graphql|vue|svelte)$/i;
+/** Naming-convention examples, not files: `kebab-case.ts`, `PascalCase.tsx`, ... */
+const NAMING_PLACEHOLDER = /^(kebab-case|camelCase|PascalCase|snake_case|SCREAMING_SNAKE_CASE)(\..+)?$/;
 
 /**
  * Normalise a candidate token to a repo-relative path worth checking,
@@ -178,8 +197,11 @@ const PATH_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|json|jsonc|md|mdc|yml|yaml|toml|py|go
  * absolute/home/env-var path, placeholder, glob, generated output, ...).
  */
 export function normalizePathRef(raw: string): string | null {
-  let v = raw.trim().replace(/^<|>$/g, "").replace(/[),.;]+$/, "");
+  let v = raw.trim().replace(/^<|>$/g, "");
+  if (v.includes("...")) return null; // `it/...`, `src/...` — ellipsis placeholder (check before stripping dots)
+  v = v.replace(/[),;]+$/, "").replace(/(?<!\.)\.$/, "");
   if (!v || v.length > 200) return null;
+  if (/[^\x00-\x7F]/.test(v)) return null; // `worker-♫/` style placeholders; real non-ASCII paths are vanishingly rare in rules
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(v)) return null;      // any URI scheme: https:, mailto:, file:, vscode:
   if (v.startsWith("//") || v.startsWith("#")) return null;  // protocol-relative URL, anchor
   if (v.startsWith("/") || v.startsWith("~") || v.startsWith("$") || v.startsWith("%")) return null; // absolute, home, env
@@ -191,10 +213,18 @@ export function normalizePathRef(raw: string): string | null {
   if (!v || v.includes(":")) return null;                    // host:port and friends
   if (/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(v)) return null;      // date
   if (v.startsWith("path/to/") || v === "path/to") return null; // doc placeholder
-  const first = v.replace(/^\.\//, "").split("/")[0];
+  const segsAll = v.replace(/^\.\//, "").split("/").filter((s) => s && s !== "." && s !== "..");
+  const first = segsAll[0] ?? "";
   if (GENERATED_SEGMENTS.has(first)) return null;            // build output, absent in clean CI
-  if (/^\.env(\..+)?$/.test(basename(v))) return null;       // secrets file, legitimately absent
-  if (/(^|\.)local\./.test(basename(v))) return null;        // machine-local copy target (config/local.json style)
+  if (segsAll.some((s) => GENERATED_ANYWHERE.has(s) || s.endsWith("-dist"))) return null; // packages/next/dist/, wrangler-dist/cli.js
+  if (v.includes("/") && first.startsWith(".") && first.length > 1 && !COMMITTED_DOT_DIRS.has(first))
+    return null;                                             // tool-generated hidden dir: .build/, .search-index/
+  const base = basename(v);
+  if (/^\.env(\..+)?$/.test(base)) return null;              // secrets file, legitimately absent
+  if (/(^|\.)local\./.test(base)) return null;               // machine-local copy target (config/local.json style)
+  if (/\.generated\./.test(base)) return null;               // generated artifact (ThirdPartyNotices.generated.txt)
+  if (/^\.[a-z0-9]+(\.[a-z0-9]+)*$/i.test(base) && PATH_EXT.test(base)) return null; // extension-only token: .spec.ts, .mjs
+  if (NAMING_PLACEHOLDER.test(base)) return null;            // naming-convention example, not a file
   if (!v.includes("/")) return PATH_EXT.test(v) ? v : null;  // bare filename needs a known extension
   const segs = v.split("/").filter((s) => s && s !== "." && s !== "..");
   if (segs.length && segs.every((s) => /^[A-Z][A-Z0-9]*$/.test(s))) return null; // CI/CD and other acronyms
@@ -212,6 +242,8 @@ export interface Reference {
   value: string;
   line: number;
   scope?: ScriptScope;
+  /** Script referenced without `run` (`pnpm tsx`): may be a dependency binary, not a script. */
+  runless?: boolean;
 }
 
 const MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -224,7 +256,7 @@ const BUILTINS: Record<string, Set<string>> = {
 };
 /** npm/bun only run these lifecycle scripts without `run`. */
 const RUNLESS_LIFECYCLE = new Set(["test", "start", "stop", "restart"]);
-const SCRIPT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9:_./-]*$/;
+const SCRIPT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/; // no `/`: `bun run file.ts` runs a file, not a script
 
 /** Parse one shell-ish command segment; returns a script reference or null. */
 function parseCommand(segment: string, line: number, cdDir: string | null, allowRunless: boolean): Reference | null {
@@ -254,25 +286,25 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   if (!sub) return null;
   const rest = args.slice(j + 1).filter((a) => !a.startsWith("-"));
   const fanoutTail = args.slice(j + 1).includes("--workspaces");
-  const mk = (name: string | undefined): Reference | null =>
-    name && SCRIPT_NAME.test(name) && !BUILTINS[mgr].has(name)
-      ? { kind: "script", value: name, line, scope: fanoutTail ? { type: "fanout" } : scope }
+  const mk = (name: string | undefined, runless = false): Reference | null =>
+    name && SCRIPT_NAME.test(name) && !PATH_EXT.test(name) && !BUILTINS[mgr].has(name)
+      ? { kind: "script", value: name, line, scope: fanoutTail ? { type: "fanout" } : scope, runless }
       : null;
   if (sub === "run" || sub === "run-script") return mk(rest[0]);
   if (mgr === "yarn" && sub === "workspace") {
     const [target, maybeRun, script] = [args[j + 1], args[j + 2], args[j + 3]];
     if (!target) return null;
     scope = { type: "package", target };
-    return mk(maybeRun === "run" ? script : maybeRun);
+    return maybeRun === "run" ? mk(script) : mk(maybeRun, true);
   }
   if (mgr === "yarn" && sub === "workspaces") {
     scope = { type: "fanout" };
-    return mk(args[j + 1] === "run" ? args[j + 2] : args[j + 1]);
+    return args[j + 1] === "run" ? mk(args[j + 2]) : mk(args[j + 1], true);
   }
   if (!allowRunless) return null; // prose: "yarn is great" is not a script reference
   if (BUILTINS[mgr].has(sub)) return null;
   if ((mgr === "npm" || mgr === "bun") && !RUNLESS_LIFECYCLE.has(sub)) return null;
-  return mk(sub);
+  return mk(sub, true);
 }
 
 /** Extract script references from a line of shell-ish text (code span or fenced block). */
@@ -334,7 +366,7 @@ export function extractReferences(content: string): Reference[] {
   // De-duplicate identical references on the same line.
   const seen = new Set<string>();
   return refs.filter((r) => {
-    const key = `${r.kind}:${r.value}:${r.line}:${JSON.stringify(r.scope ?? null)}`;
+    const key = `${r.kind}:${r.value}:${r.line}:${JSON.stringify(r.scope ?? null)}:${r.runless ?? false}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -343,13 +375,42 @@ export function extractReferences(content: string): Reference[] {
 
 // ---------------------------------------------------------------- packages
 
-interface Pkg { dir: string; name?: string; scripts: Set<string>; }
+interface Pkg { dir: string; name?: string; scripts: Set<string>; bins: Set<string>; repository?: string; }
+
+/** Dependency name -> binary name when they differ (`pnpm tsc` runs typescript's bin). */
+const BIN_ALIASES: Record<string, string> = {
+  typescript: "tsc", "@playwright/test": "playwright", "@biomejs/biome": "biome",
+  "@angular/cli": "ng", "@nestjs/cli": "nest", "vue-tsc": "vue-tsc",
+};
 
 function readPkg(dir: string): Pkg | null {
   try {
-    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as
-      { name?: string; scripts?: Record<string, string> };
-    return { dir, name: pkg.name, scripts: new Set(Object.keys(pkg.scripts ?? {})) };
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
+      name?: string; scripts?: Record<string, string>;
+      dependencies?: Record<string, string>; devDependencies?: Record<string, string>;
+      repository?: string | { url?: string };
+    };
+    const bins = new Set<string>();
+    for (const dep of [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})]) {
+      bins.add(dep.split("/").pop()!); // @scope/name -> name (the usual bin name)
+      if (BIN_ALIASES[dep]) bins.add(BIN_ALIASES[dep]);
+    }
+    const repository = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;
+    return { dir, name: pkg.name, scripts: new Set(Object.keys(pkg.scripts ?? {})), bins, repository };
+  } catch { return null; }
+}
+
+/** `owner/repo` for this checkout, from package.json repository or the git origin remote. */
+function ownRepoSlug(root: string, rootPkg: Pkg | null): string | null {
+  const fromUrl = (url: string | undefined): string | null => {
+    const m = url?.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/);
+    return m ? `${m[1]}/${m[2]}` : null;
+  };
+  const fromPkg = fromUrl(rootPkg?.repository);
+  if (fromPkg) return fromPkg;
+  try {
+    const cfg = readFileSync(join(root, ".git", "config"), "utf8");
+    return fromUrl(cfg.match(/url\s*=\s*(\S+)/)?.[1]);
   } catch { return null; }
 }
 
@@ -357,15 +418,16 @@ function readPkg(dir: string): Pkg | null {
 function collectPackages(root: string): Pkg[] {
   const out: Pkg[] = [];
   const walk = (dir: string, depth: number): void => {
-    const pkg = readPkg(dir);
-    if (pkg) out.push(pkg);
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    if (entries.some((e) => e.name === "package.json")) {
+      const pkg = readPkg(dir);
+      if (pkg) out.push(pkg);
+    }
     if (depth >= 6) return;
-    let entries: string[];
-    try { entries = readdirSync(dir); } catch { return; }
     for (const e of entries) {
-      if (SKIP_DIRS.has(e)) continue;
-      const p = join(dir, e);
-      try { if (statSync(p).isDirectory()) walk(p, depth + 1); } catch { /* ignore */ }
+      if (SKIP_DIRS.has(e.name)) continue;
+      if (e.isDirectory()) walk(join(dir, e.name), depth + 1);
     }
   };
   walk(root, 0);
@@ -383,6 +445,47 @@ function nearestPkg(root: string, dir: string): Pkg | null {
     if (parent === cur || !cur.startsWith(root)) return null;
     cur = parent;
   }
+}
+
+/**
+ * Suffix index of every path in the repo (files and directories), for
+ * `missing-path`: rule files routinely reference paths relative to the
+ * directory under discussion (`vs/workbench/browser/`, bare `interface.ts`
+ * under a `src/` heading), not relative to the rule file or root. A
+ * reference that exists *somewhere* in the repo is not drift; one that
+ * exists nowhere is. Fixture/snapshot paths only satisfy references that
+ * themselves point into fixtures, so a deleted real file is not masked by
+ * a test fixture with the same suffix.
+ */
+const FIXTURE_SEGMENTS = new Set(["__fixtures__", "__snapshots__", "fixtures"]);
+function buildSuffixIndex(root: string): Map<string, number> {
+  const index = new Map<string, number>(); // suffix -> 1 = real path, 2 = fixture path
+  const seen = new Set<string>();
+  const add = (rel: string): void => {
+    const segs = rel.split("/");
+    const flag = segs.some((s) => FIXTURE_SEGMENTS.has(s)) ? 2 : 1;
+    for (let i = Math.max(0, segs.length - 8); i < segs.length; i++) {
+      const suffix = segs.slice(i).join("/");
+      index.set(suffix, (index.get(suffix) ?? 0) | flag);
+    }
+  };
+  const walk = (dir: string): void => {
+    let real: string;
+    try { real = realpathSync(dir); } catch { return; }
+    if (seen.has(real)) return;
+    seen.add(real);
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (SKIP_DIRS.has(e.name)) continue;
+      add(relative(root, join(dir, e.name)).split(sep).join("/"));
+      // Dirent.isDirectory() is false for symlinks: symlinked dirs are not
+      // followed into the index (cycle/escape safety); exact checks still see them.
+      if (e.isDirectory()) walk(join(dir, e.name));
+    }
+  };
+  walk(root);
+  return index;
 }
 
 // ---------------------------------------------------------------- lint
@@ -411,7 +514,8 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
     const has = (pkgs: Array<Pkg | null>): boolean | null => {
       const real = pkgs.filter((p): p is Pkg => p !== null);
       if (!real.length) return null;
-      return real.some((p) => p.scripts.has(ref.value));
+      // Run-less form (`pnpm tsx`) may invoke a dependency binary, not a script.
+      return real.some((p) => p.scripts.has(ref.value) || (ref.runless && p.bins.has(ref.value)));
     };
     switch (scope.type) {
       case "fanout": return has(packages);
@@ -431,10 +535,40 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
         const dir = existsSync(resolve(ruleDir, scope.dir)) ? resolve(ruleDir, scope.dir) : resolve(root, scope.dir);
         return has([readPkg(dir) ?? nearestPkg(root, dir)]); // targeted: no root fallback (would mask drift)
       }
-      default:
-        return has([nearestPkg(root, ruleDir), rootPkg]);
+      default: {
+        const nearest = nearestPkg(root, ruleDir);
+        const direct = has([nearest, rootPkg]);
+        if (direct !== false) return direct;
+        // Package-level commands are routinely documented in the root rules
+        // ("run these from within a package directory: pnpm build:watch").
+        // Fall back to packages under the nearest package's subtree — for a
+        // root rule file that is the whole workspace; for a package's own
+        // rules it does not let a sibling package mask drift.
+        const base = nearest?.dir ?? root;
+        return has(packages.filter((p) => p.dir === base || p.dir.startsWith(base + sep)));
+      }
     }
   };
+
+  let suffixIndex: Map<string, number> | null = null;
+  const existsSomewhere = (clean: string): boolean => {
+    suffixIndex ??= buildSuffixIndex(root);
+    const wantFixture = clean.split("/").some((s) => FIXTURE_SEGMENTS.has(s));
+    const variants = [clean];
+    if (!PATH_EXT.test(clean)) {
+      // Extensionless import (`./generate-auth-url`) and directory index.
+      for (const ext of [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md"])
+        variants.push(clean + ext, `${clean}/index${ext}`);
+    }
+    if (/\.(js|mjs|cjs)$/.test(clean))
+      // Docs cite the compiled name; the source is .ts (`workbench.desktop.main.js`).
+      for (const ext of [".ts", ".tsx", ".mts"]) variants.push(clean.replace(/\.(js|mjs|cjs)$/, ext));
+    return variants.some((v) => {
+      const flags = suffixIndex!.get(v) ?? 0;
+      return wantFixture ? flags !== 0 : (flags & 1) !== 0;
+    });
+  };
+  const ownSlug = ownRepoSlug(root, rootPkg);
 
   for (const file of files) {
     const rel = relative(root, file).split(sep).join("/");
@@ -451,18 +585,29 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
             message: `Script "${ref.value}" is not defined in the relevant package.json`, reference: ref.value });
       } else {
         if (matchesAny(config.ignorePaths, ref.value)) continue;
+        if (ownSlug && ref.value === ownSlug) continue; // `vercel/next.js` naming this repo
         const rule: RuleId = ref.kind === "link" ? "dead-link" : "missing-path";
         const sev = severityFor(rule);
         if (sev === "off") continue;
         const candidates = [resolve(dirname(file), ref.value), resolve(root, ref.value)];
         if (candidates.some((c) => existsSync(c))) continue;
-        // Slash tokens with no extension and no existing anchor directory are
-        // prose (input/output, application/json, owner/repo), not paths.
-        const clean = ref.value.replace(/^\.\//, "");
-        const anchored = ref.value.startsWith("./") || ref.value.startsWith("../") || ref.value.endsWith("/");
-        if (!anchored && !PATH_EXT.test(clean)) {
-          const first = clean.split("/")[0];
-          if (!existsSync(join(dirname(file), first)) && !existsSync(join(root, first))) continue;
+        const clean = ref.value.replace(/\/$/, "").replace(/^(\.\/|\.\.\/)+/, "");
+        // References escaping the repo root point at a sibling checkout
+        // (`../../../vscode-tools/...`) — not this repo's contract. Unless
+        // the target exists inside the repo, which smells like one `../` too many.
+        const escapesRoot = !candidates[0].startsWith(root + sep) && candidates[0] !== root;
+        if (escapesRoot && !existsSomewhere(clean)) continue;
+        // missing-path (warn) means "exists nowhere in the repo": references
+        // are usually relative to the directory under discussion. dead-link
+        // (error) stays strict — Markdown links have defined semantics.
+        if (ref.kind === "path" && existsSomewhere(clean)) continue;
+        // Multi-segment slash tokens with no extension whose first segment is
+        // not a root entry are prose/imports/refs (input/output, next/link,
+        // origin/main, actions/checkout), not root-relative paths.
+        const cleanNoSlash = clean.replace(/\/$/, "");
+        if (!PATH_EXT.test(cleanNoSlash) && cleanNoSlash.includes("/")) {
+          const first = cleanNoSlash.split("/")[0];
+          if (!existsSync(join(root, first))) continue;
         }
         diagnostics.push({ file: rel, line: ref.line, rule, severity: sev,
           message: `Referenced path "${ref.value}" does not exist`, reference: ref.value });

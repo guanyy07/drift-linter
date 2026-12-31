@@ -6,6 +6,52 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-31
+
+First stable release. The rule semantics below are the v1 contract:
+`dead-link` and targeted `missing-script` are strict; `missing-path` and
+untargeted `missing-script` flag only what exists nowhere relevant, because
+false positives get linters deleted from CI.
+
+### Changed
+
+- `missing-path` now means "exists nowhere in the repo": references resolve
+  against a suffix index of the whole tree (rule files cite paths relative
+  to the directory under discussion, e.g. `vs/workbench/browser/`, bare
+  `interface.ts`), including extensionless-import (`./generate-url`) and
+  compiled-name (`.js` → `.ts`) variants. Fixture/snapshot paths only
+  satisfy references that point into fixtures.
+- Untargeted script references fall back to workspace packages under the
+  nearest package's subtree (package-level commands documented in root
+  rules); a package's own rules are still not masked by siblings, and
+  targeted commands (`--filter`, `cd <dir> &&`) stay strict.
+- The GitHub Action builds from source at the pinned ref instead of running
+  an npm package; the `version` input is removed (pin the action ref).
+- `--version` reads `package.json` instead of a hardcoded copy.
+
+### Fixed
+
+False positives found by linting the real rule files of vercel/next.js,
+microsoft/vscode, facebook/react, vercel/ai, sveltejs/svelte,
+cloudflare/workers-sdk, anthropics/claude-code and astral-sh/uv
+(83 rule files: 451 diagnostics → 47, errors 7 → 0):
+
+- Run-less commands invoking dependency binaries (`pnpm tsx`, `pnpm tsc`)
+  are no longer missing scripts; explicit `pnpm run <name>` still must be
+  a script. `bun run file.ts` is a file, not a script.
+- Links escaping the repo root (sibling checkouts) are skipped, unless the
+  target exists inside the repo (one `../` too many).
+- Extension-only tokens (`.spec.ts`), naming-convention examples
+  (`kebab-case.ts`, `PascalCase.tsx`), `process.env`, ellipsis placeholders
+  (`it/...` — previously mangled to `it/`), generated segments anywhere in
+  a path (`packages/next/dist/`, `wrangler-dist/cli.js`), tool-generated
+  hidden dirs (`.build/`, `.search-index/`), `*.generated.*` files,
+  import specifiers / git refs / `owner/repo` tokens (`next/link`,
+  `origin/main`, `actions/checkout`, the repo's own slug), and
+  non-ASCII placeholder paths (`worker-♫/`).
+- Symlinked rule files (`CLAUDE.md -> AGENTS.md`) are checked once, not
+  reported twice.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
