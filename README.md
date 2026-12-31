@@ -218,6 +218,25 @@ drift-linter --compile rules.md --out . --check   # exit 1 if stale
 
 Use `--targets AGENTS.md,CLAUDE.md` to emit a subset.
 
+## Adopting on a repo that already has drift (baseline ratchet)
+
+You do not have to fix every existing problem before CI can go green.
+Record today's drift as known debt, commit the baseline, and from then
+on only **new** drift fails:
+
+```sh
+npx drift-linter --update-baseline   # writes .drift-baseline.json
+npx drift-linter                     # auto-loads it; known drift suppressed
+```
+
+Baseline identity is file + rule + reference + count — line numbers and
+message wording are excluded, so moving a paragraph does not resurrect
+baselined debt, while a second copy of a baselined problem beyond the
+recorded count still surfaces. Entries whose problem got fixed are
+reported as **stale**; re-run `--update-baseline` to prune them, so the
+baseline only ever shrinks. `--baseline <path>` relocates the file and
+`--no-baseline` ignores it for a full-picture run.
+
 ## CI usage
 
 Plain step:

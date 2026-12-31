@@ -98,7 +98,6 @@ const RULE_IDS = new Set<string>([
   "oversized-instructions", "token-budget", "shadowed-rule-file",
   "conflicting-directive", "duplicate-instructions",
 ]);
-
 export function validateConfig(raw: unknown, source = ".drift-linter.json"): DriftConfig {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw))
     throw new ConfigError(`${source}: top level must be a JSON object`);
@@ -1554,4 +1553,118 @@ export function compileRules(source: string, options: CompileOptions = {}): Reco
     out[t] = all[t];
   }
   return out;
+}
+
+// ---------------------------------------------------------------- baseline
+//
+// The ratchet: a repo adopting drift-linter usually already has drift.
+// Fixing it all before CI can go green is why linters get uninstalled.
+// A baseline records the diagnostics that exist today; lint then fails
+// only on NEW drift, and entries whose problem got fixed are reported
+// as stale so the baseline only ever shrinks. Identity is
+// (file, rule, reference) with a count — line numbers and message
+// wording are deliberately excluded, so moving a paragraph or rewording
+// a message does not resurrect baselined debt.
+
+export interface BaselineEntry {
+  file: string;
+  rule: RuleId;
+  reference: string;
+  count: number;
+}
+
+export interface BaselineFile {
+  version: 1;
+  tool: "drift-linter";
+  entries: BaselineEntry[];
+}
+
+export interface BaselineOutcome {
+  /** Diagnostics NOT covered by the baseline (what CI should judge). */
+  result: LintResult;
+  /** Diagnostics the baseline covered. */
+  suppressed: Diagnostic[];
+  /** Baseline entries (partly) fixed since recording: count = leftover. */
+  stale: BaselineEntry[];
+}
+
+const baselineKey = (file: string, rule: string, reference: string) =>
+  `${file}\0${rule}\0${reference}`;
+
+/** Record every diagnostic in `result` as known debt. Deterministic order. */
+export function buildBaseline(result: LintResult): BaselineFile {
+  const counts = new Map<string, BaselineEntry>();
+  for (const d of result.diagnostics) {
+    const key = baselineKey(d.file, d.rule, d.reference);
+    const entry = counts.get(key);
+    if (entry) entry.count++;
+    else counts.set(key, { file: d.file, rule: d.rule, reference: d.reference, count: 1 });
+  }
+  const entries = [...counts.values()].sort((a, b) =>
+    a.file.localeCompare(b.file) || a.rule.localeCompare(b.rule) ||
+    a.reference.localeCompare(b.reference));
+  return { version: 1, tool: "drift-linter", entries };
+}
+
+export function serializeBaseline(baseline: BaselineFile): string {
+  return JSON.stringify(baseline, null, 2) + "\n";
+}
+
+/** Parse and strictly validate a baseline file. Throws ConfigError. */
+export function parseBaseline(text: string, source = ".drift-baseline.json"): BaselineFile {
+  let raw: unknown;
+  try { raw = JSON.parse(text); }
+  catch (e) { throw new ConfigError(`${source}: not valid JSON: ${(e as Error).message}`); }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    throw new ConfigError(`${source}: baseline must be a JSON object.`);
+  const obj = raw as Record<string, unknown>;
+  if (obj.version !== 1)
+    throw new ConfigError(`${source}: unsupported baseline version ${JSON.stringify(obj.version)} (expected 1). Re-run with --update-baseline.`);
+  if (!Array.isArray(obj.entries))
+    throw new ConfigError(`${source}: "entries" must be an array.`);
+  const seen = new Set<string>();
+  const entries: BaselineEntry[] = obj.entries.map((e, i) => {
+    if (typeof e !== "object" || e === null || Array.isArray(e))
+      throw new ConfigError(`${source}: entries[${i}] must be an object.`);
+    const { file, rule, reference, count } = e as Record<string, unknown>;
+    if (typeof file !== "string" || file === "" ||
+        typeof rule !== "string" || !RULE_IDS.has(rule) ||
+        typeof reference !== "string" ||
+        typeof count !== "number" || !Number.isInteger(count) || count <= 0)
+      throw new ConfigError(
+        `${source}: entries[${i}] needs {file, rule (known rule id), reference, count (positive integer)}.`);
+    const key = baselineKey(file, rule, reference);
+    if (seen.has(key))
+      throw new ConfigError(`${source}: duplicate baseline entry for ${file} ${rule} ${reference}.`);
+    seen.add(key);
+    return { file, rule: rule as RuleId, reference, count };
+  });
+  return { version: 1, tool: "drift-linter", entries };
+}
+
+/**
+ * Split `result` into new vs baselined diagnostics. A baselined entry
+ * with count N covers up to N matching diagnostics; a (N+1)th identical
+ * problem is new drift and surfaces. Entries covering more than still
+ * exists are stale (the debt shrank — prune with --update-baseline).
+ */
+export function applyBaseline(result: LintResult, baseline: BaselineFile): BaselineOutcome {
+  const remaining = new Map<string, BaselineEntry & { left: number }>();
+  for (const e of baseline.entries)
+    remaining.set(baselineKey(e.file, e.rule, e.reference), { ...e, left: e.count });
+  const fresh: Diagnostic[] = [];
+  const suppressed: Diagnostic[] = [];
+  for (const d of result.diagnostics) {
+    const slot = remaining.get(baselineKey(d.file, d.rule, d.reference));
+    if (slot && slot.left > 0) { slot.left--; suppressed.push(d); }
+    else fresh.push(d);
+  }
+  const stale = [...remaining.values()]
+    .filter((e) => e.left > 0)
+    .map(({ file, rule, reference, left }) => ({ file, rule, reference, count: left }));
+  return {
+    result: { diagnostics: fresh, filesChecked: result.filesChecked },
+    suppressed,
+    stale,
+  };
 }

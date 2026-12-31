@@ -2,7 +2,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COMPILE_TARGETS, ConfigError, compileRules, formatSarif, formatText, lintRepo } from "./index.js";
+import {
+  COMPILE_TARGETS, ConfigError, applyBaseline, buildBaseline, compileRules,
+  formatSarif, formatText, lintRepo, parseBaseline, serializeBaseline,
+} from "./index.js";
 
 // Single source of truth: package.json (a hardcoded copy would itself drift).
 const VERSION = (JSON.parse(readFileSync(
@@ -19,6 +22,12 @@ Lint options:
   --sarif                 Print SARIF 2.1.0 (GitHub code scanning)
   --fail-on error|warn    Exit 1 on warnings too (default: error)
   --config <path>         Config file (default: <repoPath>/.drift-linter.json)
+  --baseline <path>       Baseline file (default: <repoPath>/.drift-baseline.json
+                          when present): known drift is suppressed, only NEW
+                          drift fails; fixed entries are reported as stale
+  --update-baseline       Record current drift as the baseline (and prune
+                          stale entries), then exit 0
+  --no-baseline           Ignore any baseline file
 
 Compile options:
   --out <dir>             Output directory (default: .)
@@ -47,8 +56,8 @@ interface Parsed {
   positional: string[];
   flags: Map<string, string | true>;
 }
-const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets"]);
-const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--help", "-h", "--version", "-v"]);
+const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--update-baseline", "--no-baseline", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -141,10 +150,47 @@ function main(): number {
     if (!existsSync(root)) throw new UsageError(`path does not exist: ${root}`);
     if (flags.has("--json") && flags.has("--sarif"))
       throw new UsageError("--json and --sarif are mutually exclusive");
-    const result = lintRepo(root, { configPath: flags.get("--config") as string | undefined });
+    const full = lintRepo(root, { configPath: flags.get("--config") as string | undefined });
+    // Baseline ratchet: known drift does not fail CI, new drift does,
+    // and fixed entries surface as stale so the baseline only shrinks.
+    const baselinePath = (flags.get("--baseline") as string | undefined) ??
+      join(resolve(root), ".drift-baseline.json");
+    if (flags.has("--update-baseline")) {
+      if (flags.has("--json") || flags.has("--sarif"))
+        throw new UsageError("--update-baseline cannot combine with --json/--sarif");
+      const baseline = buildBaseline(full);
+      writeFileSync(baselinePath, serializeBaseline(baseline));
+      console.log(
+        `drift-linter: baseline written to ${baselinePath} ` +
+        `(${full.diagnostics.length} known problem(s), ${baseline.entries.length} entr${baseline.entries.length === 1 ? "y" : "ies"}). ` +
+        `Commit it; CI now fails only on new drift.`);
+      return 0;
+    }
+    let result = full;
+    let baselineNote: { suppressed: number; stale: number } | undefined;
+    if (!flags.has("--no-baseline") && (flags.has("--baseline") || existsSync(baselinePath))) {
+      let text: string;
+      try { text = readFileSync(baselinePath, "utf8"); }
+      catch (e) { throw new UsageError(`cannot read baseline ${baselinePath}: ${(e as Error).message}`); }
+      const outcome = applyBaseline(full, parseBaseline(text, baselinePath));
+      result = outcome.result;
+      baselineNote = {
+        suppressed: outcome.suppressed.length,
+        stale: outcome.stale.reduce((n, e) => n + e.count, 0),
+      };
+    }
     if (flags.has("--sarif")) console.log(JSON.stringify(formatSarif(result, { version: VERSION }), null, 2));
-    else if (flags.has("--json")) console.log(JSON.stringify(result, null, 2));
-    else console.log(formatText(result));
+    else if (flags.has("--json"))
+      console.log(JSON.stringify(baselineNote ? { ...result, baseline: baselineNote } : result, null, 2));
+    else {
+      console.log(formatText(result));
+      if (baselineNote && (baselineNote.suppressed || baselineNote.stale))
+        console.log(
+          `baseline: ${baselineNote.suppressed} known problem(s) suppressed` +
+          (baselineNote.stale
+            ? `; ${baselineNote.stale} stale entr${baselineNote.stale === 1 ? "y" : "ies"} (fixed since recording) — run --update-baseline to prune`
+            : ""));
+    }
     const bad = result.diagnostics.some((d) => failOn === "warn" || d.severity === "error");
     return bad ? 1 : 0;
   } catch (e) {

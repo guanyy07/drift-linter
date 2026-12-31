@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Baseline ratchet for adopting on a repo that already has drift:
+  `drift-linter --update-baseline` records today's diagnostics in
+  `.drift-baseline.json` (identity = file + rule + reference + count;
+  line numbers and message wording excluded, so moving a paragraph
+  does not resurrect debt). Later runs auto-load it: known drift is
+  suppressed and only NEW drift fails CI, a duplicate beyond the
+  baselined count surfaces, and entries fixed since recording are
+  reported as stale so the baseline only shrinks. `--baseline <path>`
+  relocates it, `--no-baseline` ignores it; JSON output gains a
+  `baseline: {suppressed, stale}` summary and SARIF contains only new
+  diagnostics. Library: `buildBaseline` / `parseBaseline` /
+  `serializeBaseline` / `applyBaseline`.
+
 - `pnpm-workspace.yaml` awareness: when `packages:` globs are declared
   (block or flow style, `*`/`**`/`?`, `{a,b}` braces, `!` negations),
   only matching directories plus the root count as workspace members —
