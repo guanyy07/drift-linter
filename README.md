@@ -4,6 +4,11 @@
 [![license](https://img.shields.io/github/license/guanyy07/drift-linter.svg)](./LICENSE)
 [![release](https://img.shields.io/github/v/release/guanyy07/drift-linter.svg)](https://github.com/guanyy07/drift-linter/releases)
 
+<p align="center"><img src="docs/assets/hero.png" alt="Drift Linter" width="100%"></p>
+
+<p align="center"><a href="https://guanyy07.github.io/drift-linter/"><b>Website</b></a> · <a href="docs/assets/demo.gif">Demo GIF</a> · <a href="https://www.npmjs.com/package/drift-linter">npm</a></p>
+
+<p align="center"><img src="docs/assets/demo.gif" alt="Drift Linter demo" width="100%"></p>
 **Stop your AGENTS.md from lying to your coding agents.**
 
 Typecheck the contract between your agent rules and your repo —
@@ -26,15 +31,15 @@ format so the copies cannot drift from each other either.
 
 ## Quick start
 
-Not on npm yet — run it straight from GitHub (Node >= 20). **Zero
+On npm (Node >= 20). **Zero
 config**: no config file, no flags, sensible defaults (errors fail CI,
 warnings don't — see [defaults](#zero-config-defaults)):
 
 ```bash
-npx github:guanyy07/drift-linter#v1.0.0 .                  # lint the current repo
-npx github:guanyy07/drift-linter#v1.0.0 . --fail-on warn   # strict: warnings fail too
-npx github:guanyy07/drift-linter#v1.0.0 . --json           # machine-readable diagnostics
-npx github:guanyy07/drift-linter#v1.0.0 . --sarif > drift.sarif  # GitHub code scanning
+npx drift-linter .                  # lint the current repo
+npx drift-linter . --fail-on warn   # strict: warnings fail too
+npx drift-linter . --json           # machine-readable diagnostics
+npx drift-linter . --sarif > drift.sarif  # GitHub code scanning
 ```
 
 Real output, from the intentionally drifted repo in [`examples/`](./examples).
@@ -210,7 +215,7 @@ Use `--targets AGENTS.md,CLAUDE.md` to emit a subset.
 Plain step:
 
 ```yaml
-- run: npx github:guanyy07/drift-linter#v1.0.0 . --fail-on warn
+- run: npx drift-linter . --fail-on warn
 ```
 
 Or the bundled composite GitHub Action:

@@ -48,7 +48,7 @@
     "sarif"
   ],
   "license": "MIT",
-  "homepage": "https://github.com/guanyy07/drift-linter#readme",
+  "homepage": "https://guanyy07.github.io/drift-linter/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/guanyy07/drift-linter.git"
