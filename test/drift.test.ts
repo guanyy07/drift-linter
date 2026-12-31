@@ -632,3 +632,115 @@ test("false-positive regression: realistic clean monorepo yields zero diagnostic
   assert.equal(r.filesChecked, 3);
   assert.deepEqual(r.diagnostics, []);
 });
+
+// ---------------------------------------------------------------- structural rules
+
+test("oversized-instructions: chain crosses 32KiB once per branch, override wins its dir", () => {
+  const root = fixture();
+  const filler = "x".repeat(20000);
+  writeFileSync(join(root, "AGENTS.md"), `# Root\n${filler}\n`);
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/AGENTS.md"), `# Web\n${filler}\n`);
+  mkdirSync(join(root, "packages/web/sub"), { recursive: true });
+  writeFileSync(join(root, "packages/web/sub/AGENTS.md"), "# Sub\nsmall\n");
+  const r = lintRepo(root);
+  const over = r.diagnostics.filter((d) => d.rule === "oversized-instructions");
+  assert.equal(over.length, 1); // crossing point only, not every nested file
+  assert.equal(over[0].file, "packages/web/AGENTS.md");
+  assert.equal(over[0].severity, "warn");
+  assert.match(over[0].message, /project_doc_max_bytes/);
+  // Raising the budget in config (matching a raised Codex limit) silences it.
+  assert.equal(lintRepo(root, { config: { maxInstructionBytes: 100000, maxRuleFileTokens: 0 } })
+    .diagnostics.filter((d) => d.rule === "oversized-instructions").length, 0);
+  // 0 disables.
+  assert.equal(lintRepo(root, { config: { maxInstructionBytes: 0, maxRuleFileTokens: 0 } })
+    .diagnostics.length, 0);
+});
+
+test("shadowed-rule-file: AGENTS.md next to AGENTS.override.md never reaches Codex", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), "Use `src/index.ts`.\n");
+  writeFileSync(join(root, "AGENTS.override.md"), "Use `src/index.ts`.\n");
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => [d.rule, d.file, d.severity]),
+    [["shadowed-rule-file", "AGENTS.md", "warn"]]);
+});
+
+test("conflicting-directive: package-manager slot and polarity reversal, same tool is fine", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"),
+    "Use pnpm for everything. Never run `npm test` here.\n");
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/AGENTS.md"),
+    "Use npm in this package. Always run `npm test` before pushing.\n");
+  mkdirSync(join(root, "packages/api"), { recursive: true });
+  writeFileSync(join(root, "packages/api/AGENTS.md"), "Use pnpm here too.\n");
+  const r = lintRepo(root);
+  const conflicts = r.diagnostics.filter((d) => d.rule === "conflicting-directive");
+  assert.equal(conflicts.length, 2);
+  assert.ok(conflicts.every((d) => d.file === "packages/web/AGENTS.md" && d.severity === "warn"));
+  assert.match(conflicts[0].message, /AGENTS\.md:1/);
+});
+
+test("duplicate-instructions: verbatim ancestor copies burn budget twice", () => {
+  const root = fixture();
+  const lines = Array.from({ length: 6 }, (_, i) =>
+    `- Rule number ${i}: always keep the generated client in sync with the schema file.`);
+  writeFileSync(join(root, "AGENTS.md"), `# Root\n${lines.join("\n")}\n`);
+  mkdirSync(join(root, "pkg"), { recursive: true });
+  writeFileSync(join(root, "pkg/AGENTS.md"), `# Pkg\n${lines.join("\n")}\n- Local rule.\n`);
+  const r = lintRepo(root);
+  const dup = r.diagnostics.filter((d) => d.rule === "duplicate-instructions");
+  assert.equal(dup.length, 1);
+  assert.equal(dup[0].file, "pkg/AGENTS.md");
+});
+
+test("token-budget: estimate warns over budget, CJK counts heavier, configurable", async () => {
+  const { estimateTokens } = await import("../src/index.js");
+  assert.ok(estimateTokens("你".repeat(100)) > estimateTokens("a".repeat(100)));
+  const root = fixture();
+  writeFileSync(join(root, "CLAUDE.md"), "word ".repeat(5000)); // ~6250 est tokens
+  const r = lintRepo(root);
+  assert.deepEqual(r.diagnostics.map((d) => d.rule), ["token-budget"]);
+  assert.equal(lintRepo(root, { config: { maxRuleFileTokens: 0 } }).diagnostics.length, 0);
+  assert.throws(() => lintRepo(root, { config: { maxRuleFileTokens: -1 } }), /maxRuleFileTokens/);
+});
+
+test("SARIF output is valid 2.1.0 shape with stable rule ids and levels", async () => {
+  const { formatSarif } = await import("../src/index.js");
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), "[gone](docs/gone.md) and `src/removed.ts`\n");
+  const sarif = formatSarif(lintRepo(root), { version: "1.0.0" }) as any;
+  assert.equal(sarif.version, "2.1.0");
+  const run = sarif.runs[0];
+  assert.equal(run.tool.driver.name, "drift-linter");
+  assert.deepEqual(run.tool.driver.rules.map((x: any) => x.id).sort(), ["dead-link", "missing-path"]);
+  const levels = Object.fromEntries(run.results.map((x: any) => [x.ruleId, x.level]));
+  assert.equal(levels["dead-link"], "error");
+  assert.equal(levels["missing-path"], "warning");
+  assert.equal(run.results[0].locations[0].physicalLocation.artifactLocation.uri, "AGENTS.md");
+  assert.ok(run.results[0].partialFingerprints["drift-linter/v1"]);
+  // CLI: --sarif emits parseable JSON; --json + --sarif is a usage error.
+  const ok = runCli([root, "--sarif"]);
+  assert.equal(JSON.parse(ok.out).version, "2.1.0");
+  assert.equal(runCli([root, "--json", "--sarif"]).code, 2);
+});
+
+test("zero-config: no config file, no flags, structural warnings do not fail by default", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), "Use `src/index.ts`.\n");
+  writeFileSync(join(root, "AGENTS.override.md"), "Use `src/index.ts`.\n");
+  assert.equal(runCli([root]).code, 0); // warn-only
+  assert.equal(runCli([root, "--fail-on", "warn"]).code, 1);
+});
+
+test("conflicting-directive: positive and negative slots on one line both count", () => {
+  const root = fixture();
+  writeFileSync(join(root, "AGENTS.md"), "Use pnpm. Never use npm.\n");
+  mkdirSync(join(root, "pkg"), { recursive: true });
+  writeFileSync(join(root, "pkg/AGENTS.md"), "Use npm here.\n");
+  const conflicts = lintRepo(root).diagnostics
+    .filter((d) => d.rule === "conflicting-directive");
+  assert.equal(conflicts.length, 1); // deduped per slot, not double-reported
+  assert.match(conflicts[0].message, /pnpm|never use npm/);
+});

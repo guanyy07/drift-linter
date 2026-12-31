@@ -1,5 +1,5 @@
 name: drift-linter
-description: Lint AI agent rule files (AGENTS.md, CLAUDE.md, Cursor rules, ...) for dead path references and missing package scripts.
+description: Stop your AGENTS.md from lying to your coding agents — lint agent rule files for dead paths/scripts, oversized instruction chains and nested conflicts.
 author: drift-linter contributors
 branding:
   icon: git-pull-request
@@ -13,6 +13,10 @@ inputs:
     description: "Severity threshold that fails the job: error or warn"
     required: false
     default: "error"
+  format:
+    description: "Output format: text, json or sarif"
+    required: false
+    default: "text"
 runs:
   using: composite
   steps:
@@ -25,4 +29,10 @@ runs:
       working-directory: ${{ github.action_path }}
       run: npm ci --ignore-scripts --no-audit --no-fund && npm run build
     - shell: bash
-      run: node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}"
+      run: |
+        case "${{ inputs.format }}" in
+          text)  node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" ;;
+          json)  node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" --json ;;
+          sarif) node "${{ github.action_path }}/dist/src/cli.js" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}" --sarif ;;
+          *) echo "::error::format must be text, json or sarif"; exit 2 ;;
+        esac

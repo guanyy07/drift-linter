@@ -30,6 +30,8 @@ const tmp = mkdtempSync(join(tmpdir(), "drift-demo-"));
 try {
   run(["examples/drifted-repo"], { expectExit: 1, expectText: "4 problem(s)" });
   run(["examples/fixed-repo"], { expectExit: 0, expectText: "drift-linter: OK" });
+  // Structural rules, warn-only by default: exit 0 despite 4 warnings.
+  run(["examples/structural-repo"], { expectExit: 0, expectText: "conflicting-directive" });
   writeFileSync(join(tmp, "rules.md"), "# Rules\n\n- Entry: `src/index.ts`\n- Test: `npm test`\n");
   run(["--compile", join(tmp, "rules.md"), "--out", tmp], {
     expectExit: 0, expectText: "wrote $TMP/AGENTS.md",

@@ -6,6 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Objective structural rules (all `warn` by default, so zero-config
+  adoption never turns CI red): `oversized-instructions` (AGENTS.md
+  chain over Codex's default 32 KiB `project_doc_max_bytes` budget —
+  tail truncation / dropped nested files; reported once where the
+  chain first crosses, `AGENTS.override.md` wins its directory),
+  `token-budget` (~4,000 estimated tokens per rule file, documented
+  estimator), `shadowed-rule-file` (AGENTS.md shadowed by a sibling
+  override), `conflicting-directive` (nested vs ancestor package-manager
+  slot and exact-token polarity reversals — two-line, no semantics),
+  `duplicate-instructions` (verbatim ancestor copies burning budget
+  twice). Config: `maxInstructionBytes`, `maxRuleFileTokens` (`0`
+  disables).
+- `--sarif` output (SARIF 2.1.0, stable rule ids, error/warning levels,
+  partial fingerprints) for GitHub code scanning; `formatSarif()`
+  exported. The composite Action gains a `format` input
+  (`text` | `json` | `sarif`).
+- `SECURITY.md`: no-telemetry / no-network / zero-dependency statement.
+  README slogan: "Stop your AGENTS.md from lying to your coding agents".
+- `scripts/scan-agents.mjs`: reproducible skeleton scan of popular
+  repositories' rule files via the GitHub API (see
+  `docs/agents-md-scan.md` for the first run's report).
+
 ### Fixed
 
 - Tilde fences (`~~~`) and long fences (```` ```` ````) are recognised:

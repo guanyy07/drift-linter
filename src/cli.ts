@@ -2,12 +2,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COMPILE_TARGETS, ConfigError, compileRules, formatText, lintRepo } from "./index.js";
+import { COMPILE_TARGETS, ConfigError, compileRules, formatSarif, formatText, lintRepo } from "./index.js";
 
 // Single source of truth: package.json (a hardcoded copy would itself drift).
 const VERSION = (JSON.parse(readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "../../package.json"), "utf8")) as { version: string }).version;
-const HELP = `drift-linter ${VERSION} — typecheck the contract between your agent rules and your repo
+const HELP = `drift-linter ${VERSION} — Stop your AGENTS.md from lying to your coding agents
 
 Usage:
   drift-linter [repoPath] [options]        Lint rule files (default repoPath: .)
@@ -16,6 +16,7 @@ Usage:
 
 Lint options:
   --json                  Print diagnostics as JSON
+  --sarif                 Print SARIF 2.1.0 (GitHub code scanning)
   --fail-on error|warn    Exit 1 on warnings too (default: error)
   --config <path>         Config file (default: <repoPath>/.drift-linter.json)
 
@@ -47,7 +48,7 @@ interface Parsed {
   flags: Map<string, string | true>;
 }
 const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets"]);
-const BOOL_FLAGS = new Set(["--json", "--force", "--check", "--help", "-h", "--version", "-v"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -138,8 +139,11 @@ function main(): number {
       throw new UsageError(`--fail-on must be "error" or "warn", got "${failOn}"`);
     const root = positional[0] ?? ".";
     if (!existsSync(root)) throw new UsageError(`path does not exist: ${root}`);
+    if (flags.has("--json") && flags.has("--sarif"))
+      throw new UsageError("--json and --sarif are mutually exclusive");
     const result = lintRepo(root, { configPath: flags.get("--config") as string | undefined });
-    if (flags.has("--json")) console.log(JSON.stringify(result, null, 2));
+    if (flags.has("--sarif")) console.log(JSON.stringify(formatSarif(result, { version: VERSION }), null, 2));
+    else if (flags.has("--json")) console.log(JSON.stringify(result, null, 2));
     else console.log(formatText(result));
     const bad = result.diagnostics.some((d) => failOn === "warn" || d.severity === "error");
     return bad ? 1 : 0;

@@ -4,7 +4,10 @@
 [![license](https://img.shields.io/github/license/guanyy07/drift-linter.svg)](./LICENSE)
 [![release](https://img.shields.io/github/v/release/guanyy07/drift-linter.svg)](https://github.com/guanyy07/drift-linter/releases)
 
-**Typecheck the contract between your agent rules and your repo.**
+**Stop your AGENTS.md from lying to your coding agents.**
+
+Typecheck the contract between your agent rules and your repo —
+`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/*` and friends.
 
 `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Cursor rules rot silently: modules
 get deleted, scripts get renamed, and your coding agent keeps following a map
@@ -13,19 +16,25 @@ contract* in those files — referenced paths and package scripts — against th
 real repository, and can compile one source rules file into every agent
 format so the copies cannot drift from each other either.
 
-> **Positioning:** existing tools score rule *style* (token budget,
-> structure, clarity). Drift Linter only verifies facts: does this path
-> exist? does this script exist? Deterministic, zero-config to start, zero
-> runtime dependencies, CI-friendly.
+> **Positioning:** existing tools score rule *style* (structure,
+> clarity, tone). Drift Linter only verifies objective facts: does this
+> path exist? does this script exist? Is the AGENTS.md chain already over
+> the byte budget your agent loads, so the tail is silently truncated?
+> Is a nested file contradicting — or verbatim-copying — its parent?
+> Deterministic, zero-config to start, zero runtime dependencies, no
+> network, no telemetry, CI-friendly.
 
 ## Quick start
 
-Not on npm yet — run it straight from GitHub (Node >= 20):
+Not on npm yet — run it straight from GitHub (Node >= 20). **Zero
+config**: no config file, no flags, sensible defaults (errors fail CI,
+warnings don't — see [defaults](#zero-config-defaults)):
 
 ```bash
 npx github:guanyy07/drift-linter#v1.0.0 .                  # lint the current repo
 npx github:guanyy07/drift-linter#v1.0.0 . --fail-on warn   # strict: warnings fail too
 npx github:guanyy07/drift-linter#v1.0.0 . --json           # machine-readable diagnostics
+npx github:guanyy07/drift-linter#v1.0.0 . --sarif > drift.sarif  # GitHub code scanning
 ```
 
 Real output, from the intentionally drifted repo in [`examples/`](./examples).
@@ -50,12 +59,30 @@ Exit codes: `0` = no drift at or above `--fail-on`, `1` = drift found,
 `2` = usage / config / IO error. See [`examples/`](./examples) for a drifted
 repo and its fixed counterpart.
 
+Structural drift is caught too — nested files contradicting their parent,
+chains over the byte budget (real output from
+[`examples/structural-repo`](./examples/structural-repo), which sets tiny
+budgets in config so the example stays small; warnings don't fail CI
+until you opt in):
+
+```console
+$ node dist/src/cli.js examples/structural-repo
+pkg/AGENTS.md:1  warn  oversized-instructions  AGENTS.md chain (AGENTS.md + pkg/AGENTS.md) is 185 bytes, over the 150-byte instruction budget (Codex default project_doc_max_bytes is 32768): …
+pkg/AGENTS.md:3  warn  conflicting-directive  Package manager conflict: this file says use npm, but AGENTS.md:3 says use pnpm. …
+pkg/AGENTS.md:3  warn  conflicting-directive  Directive conflict: this file requires `npm test`, but AGENTS.md:3 forbids it. …
+```
+
 ## What it checks
 
 | Rule | Default severity | What it means |
 | --- | --- | --- |
 | `dead-link` | `error` | A Markdown link target does not exist (relative to the rule file or the repo root). Strict, because links have defined semantics. Links escaping the repo root are treated as sibling-checkout references and skipped, unless the target exists inside the repo (one `../` too many). |
 | `missing-script` | `error` | A referenced `npm`/`pnpm`/`yarn`/`bun` script is not defined in the relevant `package.json` (see monorepo resolution below). |
+| `oversized-instructions` | `warn` | The AGENTS.md chain (root → nested, `AGENTS.override.md` wins its directory) exceeds the 32 KiB budget Codex loads by default (`project_doc_max_bytes`): the tail is truncated and deeper files can be dropped entirely. Reported once, where the chain first crosses. Raise `maxInstructionBytes` if you raised the Codex limit. |
+| `token-budget` | `warn` | A rule file exceeds ~4,000 estimated tokens (CJK ≈ 1 token/char, else ~4 chars/token — an estimate, not a tokenizer). It is paid on every agent turn. `maxRuleFileTokens` configures it; `0` disables. |
+| `shadowed-rule-file` | `warn` | `AGENTS.md` sits next to `AGENTS.override.md` in the same directory: Codex reads the override only, so the plain file never reaches the agent. |
+| `conflicting-directive` | `warn` | A nested rule file contradicts its nearest ancestor on an objective slot: package manager ("use pnpm" vs "use npm" / "never use npm") or polarity around an exact backticked token ("never run `npm test`" vs "always run `npm test`"). No semantic judgement — if it cannot be pointed at two lines, it is not reported. Intentional overrides suppress with `drift-ignore`. |
+| `duplicate-instructions` | `warn` | A nested file copies ≥5 long lines verbatim from its ancestors: inheritance already delivers them, so the copies only burn the shared byte/token budget twice. |
 | `missing-path` | `warn` | A path in a code span or `@import` exists **nowhere in the repo**. Rule files reference paths relative to the directory under discussion (`vs/workbench/browser/`, a bare `interface.ts` under a `src/` heading), so a reference that exists somewhere — including extensionless-import and compiled-name (`.js` → `.ts`) variants — is not drift. Warning by default so adopting on a legacy repo does not turn CI red on day one. |
 
 **Known misses, by design** (false positives get linters deleted from CI;
@@ -117,6 +144,20 @@ fences, and package-manager builtins (`npm ci`, `pnpm dlx`, ...). Prose like
 Suppress a single line with `<!-- drift-ignore -->`, or the next line with
 `<!-- drift-ignore-next-line -->`.
 
+### Zero-config defaults
+
+No `.drift-linter.json` required. Out of the box: rule files are
+discovered across the tree; `dead-link` / `missing-script` /
+`unreadable-file` are errors and fail the run; `missing-path` and the
+structural/budget rules (`oversized-instructions`, `token-budget`,
+`shadowed-rule-file`, `conflicting-directive`,
+`duplicate-instructions`) are warnings and **do not** fail CI until you
+opt in with `--fail-on warn` or a severity override — adopting on a
+legacy repo must not turn CI red on day one. Byte budget defaults to
+Codex's 32 KiB; token budget to ~4,000 estimated tokens per file. Every
+default is overridable in config; unknown config keys are errors, so a
+typo fails loudly instead of silently allowing drift.
+
 ## Configuration
 
 Optional `.drift-linter.json` in the repo root (or `--config <path>`).
@@ -131,6 +172,8 @@ loudly, not silently allow drift.
 | `exclude` | `string[]` | Rule files to skip, as repo-relative paths or glob-lite patterns (e.g. `examples/**`). |
 | `ruleFiles` | `string[]` | Extra rule files: basenames (`AI_RULES.md`) or repo-relative paths (`docs/agent-rules.md`). |
 | `severity` | `object` | Per-rule override: `{ "missing-path": "error" \| "warn" \| "off", ... }`. |
+| `maxInstructionBytes` | `number` | AGENTS.md chain byte budget (default `32768`; `0` disables `oversized-instructions`). Set it to match a raised Codex `project_doc_max_bytes`. |
+| `maxRuleFileTokens` | `number` | Per-file estimated-token budget (default `4000`; `0` disables `token-budget`). |
 
 ```json
 {
@@ -185,6 +228,14 @@ depend on an npm publish.
 
 ## Validated on real repositories
 
+**Top-100 scan (2026-12-31):** of the 100 most-starred GitHub
+repositories, 54 carry an `AGENTS.md` (271 files total, 25 repos with
+nested ones); 5 have a root→nested chain over Codex's default 32 KiB
+instruction budget, 4 have at least one hard error (dead link / missing
+script), and 22 lint completely clean. Full method, caveats and
+per-repo table: [docs/agents-md-scan.md](./docs/agents-md-scan.md)
+(reproduce with `node scripts/scan-agents.mjs --limit 100`).
+
 v1.0.0 was tuned against the real rule files of 8 large repositories
 (fetched via the GitHub API as fixtures: rule files + `package.json`s +
 the full path tree; no code executed). Before tuning: 451 diagnostics,
@@ -219,8 +270,9 @@ Compared by category, including where the other category is stronger:
 | False-positive controls | Varies | Ignore files | n/a | You maintain them | Built-in exemptions + `drift-ignore` + config |
 | Runtime deps / network | Varies | Varies | Varies | Yours | Zero deps, offline, no LLM |
 
-Drift Linter deliberately does **not** score clarity, token budgets or
-structure, does not call an LLM, does not check external HTTP links or
+Drift Linter deliberately does **not** score clarity or structure
+(the token *budget* rule is arithmetic, not style judgement), does not
+call an LLM, does not check external HTTP links or
 anchors, and cannot make an agent *obey* rules — it only verifies that
 what the rules reference still exists. Pair it with a style scorer and a
 link checker if you want those layers too; they are complements, not
@@ -281,6 +333,21 @@ belongs in `ignorePaths`.
 Not checked yet — see Roadmap. The underlying package scripts are still
 checked wherever they are referenced directly.
 
+**Is the token count exact?**
+No — it is a documented estimate (CJK ≈ 1 token/char, everything else
+~4 chars/token), good enough for a budget warning and never used for
+billing-grade claims. The byte budget, by contrast, is exact: Codex's
+limit is in UTF-8 bytes.
+
+**We raised `project_doc_max_bytes`. Will it nag us?**
+Set `"maxInstructionBytes"` in `.drift-linter.json` to the same value
+(or `0` to disable the rule). Same for the token budget via
+`"maxRuleFileTokens"`.
+
+**Does it phone home?**
+No. Zero runtime dependencies, no network calls, no telemetry — it
+reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
+
 ## Roadmap
 
 - [ ] Git-aware rename detection: suggest the replacement path for a dead
@@ -288,7 +355,7 @@ checked wherever they are referenced directly.
 - [ ] `--changed-only` / baseline mode for incremental adoption
 - [ ] Task-runner awareness (`turbo`, `nx`) and `pnpm-workspace.yaml` globs
 - [ ] Symbol-level checks (does `src/index.ts` still export `foo`?)
-- [ ] SARIF output for GitHub code scanning
+- [x] SARIF output for GitHub code scanning (`--sarif`)
 
 ## Contributing
 
@@ -298,3 +365,4 @@ false-positive regression tests are non-negotiable.
 ## License
 
 MIT
+

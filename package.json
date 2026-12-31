@@ -1,7 +1,7 @@
 {
   "name": "drift-linter",
   "version": "1.0.0",
-  "description": "Lint AGENTS.md / CLAUDE.md / GEMINI.md / Cursor rules against the real repo: dead path references and missing package scripts. Compile one source rules file to every agent format.",
+  "description": "Stop your AGENTS.md from lying to your coding agents: lint AGENTS.md / CLAUDE.md / GEMINI.md / Cursor rules against the real repo \u2014 dead paths, missing scripts, oversized instruction chains, nested conflicts. SARIF output, zero config, zero dependencies.",
   "type": "module",
   "bin": {
     "drift-linter": "dist/src/cli.js"
@@ -44,7 +44,8 @@
     "drift",
     "monorepo",
     "ci",
-    "github-action"
+    "github-action",
+    "sarif"
   ],
   "license": "MIT",
   "homepage": "https://github.com/guanyy07/drift-linter#readme",

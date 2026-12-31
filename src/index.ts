@@ -3,7 +3,10 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "n
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 export type Severity = "error" | "warn";
-export type RuleId = "dead-link" | "missing-path" | "missing-script" | "unreadable-file";
+export type RuleId =
+  | "dead-link" | "missing-path" | "missing-script" | "unreadable-file"
+  | "oversized-instructions" | "token-budget" | "shadowed-rule-file"
+  | "conflicting-directive" | "duplicate-instructions";
 export interface Diagnostic {
   file: string; line: number; rule: RuleId; severity: Severity;
   message: string; reference: string;
@@ -23,6 +26,19 @@ export interface DriftConfig {
   ruleFiles?: string[];
   /** Per-rule severity override; `off` disables the rule. */
   severity?: Partial<Record<RuleId, Severity | "off">>;
+  /**
+   * Byte budget for the AGENTS.md chain (root -> nested) before Codex's
+   * default `project_doc_max_bytes` truncates it. Default 32768 (32 KiB);
+   * 0 disables the `oversized-instructions` rule. Raise it here if you
+   * raised `project_doc_max_bytes` in your Codex config.
+   */
+  maxInstructionBytes?: number;
+  /**
+   * Estimated-token budget per rule file (`token-budget`, warn). The
+   * estimate is documented on `estimateTokens` — it is not a tokenizer.
+   * Default 4000; 0 disables.
+   */
+  maxRuleFileTokens?: number;
 }
 export interface LintOptions {
   /** Inline config; overrides the config file when given. */
@@ -76,8 +92,12 @@ const COMMITTED_DOT_DIRS = new Set([
 
 // ---------------------------------------------------------------- config
 
-const CONFIG_KEYS = new Set(["ignorePaths", "ignoreReferences", "ignoreScripts", "exclude", "ruleFiles", "severity"]);
-const RULE_IDS = new Set<string>(["dead-link", "missing-path", "missing-script", "unreadable-file"]);
+const CONFIG_KEYS = new Set(["ignorePaths", "ignoreReferences", "ignoreScripts", "exclude", "ruleFiles", "severity", "maxInstructionBytes", "maxRuleFileTokens"]);
+const RULE_IDS = new Set<string>([
+  "dead-link", "missing-path", "missing-script", "unreadable-file",
+  "oversized-instructions", "token-budget", "shadowed-rule-file",
+  "conflicting-directive", "duplicate-instructions",
+]);
 
 export function validateConfig(raw: unknown, source = ".drift-linter.json"): DriftConfig {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw))
@@ -90,6 +110,11 @@ export function validateConfig(raw: unknown, source = ".drift-linter.json"): Dri
     const v = cfg[key];
     if (v !== undefined && (!Array.isArray(v) || v.some((x) => typeof x !== "string")))
       throw new ConfigError(`${source}: "${key}" must be an array of strings`);
+  }
+  for (const key of ["maxInstructionBytes", "maxRuleFileTokens"] as const) {
+    const v = cfg[key];
+    if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < 0))
+      throw new ConfigError(`${source}: "${key}" must be a non-negative integer (0 disables the rule)`);
   }
   if (cfg.severity !== undefined) {
     if (typeof cfg.severity !== "object" || cfg.severity === null || Array.isArray(cfg.severity))
@@ -620,7 +645,96 @@ function buildSuffixIndex(root: string): Map<string, number> {
 const DEFAULT_SEVERITY: Record<RuleId, Severity> = {
   "dead-link": "error", "missing-script": "error", "missing-path": "warn",
   "unreadable-file": "error",
+  // Structural/budget rules are warnings by default: they are objective
+  // facts (bytes, shadowing, verbatim duplication, opposite directives),
+  // but a team may have raised its byte budget or overridden on purpose.
+  // Zero-config adoption must not turn CI red on day one.
+  "oversized-instructions": "warn", "token-budget": "warn",
+  "shadowed-rule-file": "warn", "conflicting-directive": "warn",
+  "duplicate-instructions": "warn",
 };
+
+/** Codex default `project_doc_max_bytes`: one 32 KiB budget shared by the
+ *  AGENTS.md chain from repo root down to the working directory. */
+export const DEFAULT_MAX_INSTRUCTION_BYTES = 32 * 1024;
+/** Default per-file estimated-token budget (`token-budget`). */
+export const DEFAULT_MAX_RULE_FILE_TOKENS = 4000;
+
+/**
+ * Rough token estimate for budget warnings — NOT a tokenizer. CJK
+ * characters count ~1 token each; everything else ~4 chars/token
+ * (English/code average). Good enough to say "this file costs roughly
+ * N tokens every turn"; never used for billing-grade claims.
+ */
+export function estimateTokens(content: string): number {
+  let cjk = 0;
+  for (const ch of content)
+    if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(ch)) cjk++;
+  return cjk + Math.ceil((content.length - cjk) / 4);
+}
+
+interface RuleContent { rel: string; dir: string; name: string; content: string; bytes: number }
+interface Directive { line: number; value: string }
+interface Directives {
+  pkgPositive: Directive[]; pkgNegative: Directive[];
+  required: Map<string, number>; forbidden: Map<string, number>;
+}
+
+/**
+ * Narrow, structural directive extraction for `conflicting-directive`.
+ * Only two objective shapes: package-manager slots ("use pnpm",
+ * "package manager: pnpm", "never use npm") and polarity around an exact
+ * backticked token ("never run `npm test`" vs "always run `npm test`").
+ * No semantic/LLM judgement — if it cannot be pointed at two lines, it
+ * is not reported.
+ */
+function extractDirectives(content: string): Directives {
+  const out: Directives = { pkgPositive: [], pkgNegative: [], required: new Map(), forbidden: new Map() };
+  const lines = normalizeContent(content).split("\n");
+  let fence: string | null = null;
+  lines.forEach((raw, i) => {
+    const line = i + 1;
+    const fenceMatch = raw.match(/^\s*(```+|~~~+)/);
+    if (fenceMatch) { fence = fence === null ? fenceMatch[1][0] : null; return; }
+    if (fence !== null) return;
+    if (raw.includes("drift-ignore")) return;
+    const text = raw.replace(/~~[^~]*~~/g, " ");
+    const neg = text.match(/\b(?:never|do not|don't|must not|avoid|forbidden)\b[^.\n]{0,40}?\b(?:use\s+|using\s+)?(npm|pnpm|yarn|bun)\b/i);
+    if (neg) out.pkgNegative.push({ line, value: neg[1].toLowerCase() });
+    // Positive slot is independent: "Use pnpm. Never run npm test." carries
+    // both. A "use X" immediately governed by a negation is not positive.
+    for (const pos of text.matchAll(/\b(?:use|using|prefer|package manager(?:\s+is)?\s*[:：]?)\s+`?(npm|pnpm|yarn|bun)`?\b/gi)) {
+      const before = text.slice(Math.max(0, pos.index - 24), pos.index);
+      if (/\b(?:never|do not|don't|must not|avoid|forbidden|not)\b[^.]*$/i.test(before)) continue;
+      out.pkgPositive.push({ line, value: pos[1].toLowerCase() });
+      break;
+    }
+    const slot = text.match(/^\s*(?:[-*]\s*)?(?:package manager|包管理器)\s*[:：]\s*`?(npm|pnpm|yarn|bun)`?/i);
+    if (slot && !out.pkgPositive.some((x) => x.line === line))
+      out.pkgPositive.push({ line, value: slot[1].toLowerCase() });
+    const polarity = /\b(?:never|do not|don't|must not|avoid|forbidden)\b/i.test(text) ? out.forbidden
+      : /\b(?:always|must|required)\b/i.test(text) ? out.required : null;
+    if (polarity)
+      for (const m of text.matchAll(/`([^`]{3,80})`/g)) {
+        const token = m[1].trim().toLowerCase().replace(/\s+/g, " ");
+        if (token && !polarity.has(token)) polarity.set(token, line);
+      }
+  });
+  return out;
+}
+
+/** Normalised long lines for verbatim-duplication detection. */
+function longLines(content: string): Map<string, number> {
+  const out = new Map<string, number>();
+  normalizeContent(content).split("\n").forEach((raw, i) => {
+    const norm = raw.trim().replace(/\s+/g, " ");
+    if (norm.length < 40) return;
+    if (norm.startsWith("<!-- Generated by drift-linter")) return;
+    if (/^[|:\-\s]+$/.test(norm) || norm.startsWith("```") || norm.startsWith("~~~")) return;
+    if (!out.has(norm)) out.set(norm, i + 1);
+  });
+  return out;
+}
 
 export function lintRepo(rootInput: string, options: LintOptions = {}): LintResult {
   const root = resolve(rootInput);
@@ -709,6 +823,7 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
     });
   };
   const ownSlug = ownRepoSlug(root, rootPkg);
+  const ruleContents: RuleContent[] = [];
 
   for (const file of files) {
     const rel = relative(root, file).split(sep).join("/");
@@ -724,6 +839,10 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
           message: `Rule file could not be read: ${(e as Error).message}`, reference: rel });
       continue;
     }
+    ruleContents.push({
+      rel, dir: relative(root, dirname(file)).split(sep).join("/"),
+      name: basename(file), content, bytes: Buffer.byteLength(content, "utf8"),
+    });
     for (const ref of extractReferences(content)) {
       if (ignoredRef(ref.value)) continue;
       if (ref.kind === "script") {
@@ -765,7 +884,119 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
       }
     }
   }
-  diagnostics.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+
+  // ------------------------------------------------ structural rules
+  // Objective, line-pointable facts only; all warn by default (see
+  // DEFAULT_SEVERITY). Families inherit root -> nested: AGENTS.md
+  // (AGENTS.override.md wins its directory, Codex semantics), CLAUDE.md,
+  // GEMINI.md.
+  const push = (rule: RuleId, file: string, line: number, message: string, reference: string): void => {
+    const sev = severityFor(rule);
+    if (sev !== "off") diagnostics.push({ file, line, rule, severity: sev, message, reference });
+  };
+  const familyOf = (name: string): string | null =>
+    name === "AGENTS.md" || name === "AGENTS.override.md" ? "AGENTS.md"
+    : name === "CLAUDE.md" || name === "GEMINI.md" ? name : null;
+  const byDirFamily = new Map<string, RuleContent[]>();
+  for (const rc of ruleContents) {
+    const fam = familyOf(rc.name);
+    if (!fam) continue;
+    const key = `${fam}\0${rc.dir}`;
+    byDirFamily.set(key, [...(byDirFamily.get(key) ?? []), rc]);
+  }
+  // Effective file per (family, dir): override shadows AGENTS.md.
+  const effective = new Map<string, RuleContent>();
+  for (const [key, group] of byDirFamily) {
+    const winner = group.find((g) => g.name === "AGENTS.override.md") ?? group[0];
+    effective.set(key, winner);
+    const shadowed = group.find((g) => g.name === "AGENTS.md" && winner.name === "AGENTS.override.md");
+    if (shadowed)
+      push("shadowed-rule-file", shadowed.rel, 1,
+        `AGENTS.md is shadowed by AGENTS.override.md in the same directory: Codex reads the override only, so this file never reaches the agent`,
+        "AGENTS.override.md");
+  }
+  const ancestorsOf = (rc: RuleContent): RuleContent[] => {
+    const fam = familyOf(rc.name)!;
+    const segs = rc.dir === "" ? [] : rc.dir.split("/");
+    const chain: RuleContent[] = [];
+    for (let i = 0; i < segs.length; i++) {
+      const hit = effective.get(`${fam}\0${segs.slice(0, i).join("/")}`);
+      if (hit) chain.push(hit);
+    }
+    return chain;
+  };
+  const maxBytes = config.maxInstructionBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES;
+  const maxTokens = config.maxRuleFileTokens ?? DEFAULT_MAX_RULE_FILE_TOKENS;
+  const oversizedFiles = new Set<string>();
+  for (const rc of effective.values()) {
+    if (familyOf(rc.name) !== "AGENTS.md" || maxBytes === 0) continue;
+    const chain = [...ancestorsOf(rc), rc];
+    const total = chain.reduce((n, c) => n + c.bytes, 0);
+    const parentTotal = total - rc.bytes;
+    // Report only where the chain first crosses the budget: one warning
+    // per branch, not one per nested file under an already-oversized root.
+    if (total > maxBytes && parentTotal <= maxBytes) {
+      oversizedFiles.add(rc.rel);
+      push("oversized-instructions", rc.rel, 1,
+        `AGENTS.md chain (${chain.map((c) => c.rel).join(" + ")}) is ${total} bytes, over the ${maxBytes}-byte instruction budget (Codex default project_doc_max_bytes is ${DEFAULT_MAX_INSTRUCTION_BYTES}): past the budget the tail is truncated and deeper files can be dropped entirely. Trim, move detail into nested files, or raise project_doc_max_bytes (and maxInstructionBytes here to match)`,
+        `${total} bytes`);
+    }
+  }
+  if (maxTokens > 0)
+    for (const rc of ruleContents) {
+      if (oversizedFiles.has(rc.rel)) continue; // one budget warning per file
+      const est = estimateTokens(rc.content);
+      if (est > maxTokens)
+        push("token-budget", rc.rel, 1,
+          `Rule file is ~${est} estimated tokens (budget ${maxTokens}): it is paid on every agent turn. Trim it, or raise maxRuleFileTokens if the cost is deliberate`,
+          `~${est} tokens`);
+    }
+  for (const rc of effective.values()) {
+    const chain = ancestorsOf(rc);
+    const parent = chain[chain.length - 1];
+    if (!parent) continue;
+    const child = extractDirectives(rc.content);
+    const par = extractDirectives(parent.content);
+    const seen = new Set<string>();
+    const conflict = (line: number, ref: string, msg: string): void => {
+      if (seen.has(ref)) return;
+      seen.add(ref);
+      push("conflicting-directive", rc.rel, line, msg, ref);
+    };
+    for (const c of child.pkgPositive) {
+      const pPos = par.pkgPositive.find((x) => x.value !== c.value);
+      if (pPos)
+        conflict(c.line, `package-manager:${c.value}`,
+          `Package manager conflict: this file says use ${c.value}, but ${parent.rel}:${pPos.line} says use ${pPos.value}. The nested file wins for its subtree — if that override is intentional, suppress with <!-- drift-ignore -->`);
+      const pNeg = par.pkgNegative.find((x) => x.value === c.value);
+      if (pNeg)
+        conflict(c.line, `package-manager:${c.value}`,
+          `Package manager conflict: this file says use ${c.value}, but ${parent.rel}:${pNeg.line} says never use ${c.value}. The nested file wins for its subtree — if that override is intentional, suppress with <!-- drift-ignore -->`);
+    }
+    for (const [token, line] of child.required) {
+      const pLine = par.forbidden.get(token);
+      if (pLine !== undefined)
+        conflict(line, token,
+          `Directive conflict: this file requires \`${token}\`, but ${parent.rel}:${pLine} forbids it. The nested file wins for its subtree — if that override is intentional, suppress with <!-- drift-ignore -->`);
+    }
+    for (const [token, line] of child.forbidden) {
+      const pLine = par.required.get(token);
+      if (pLine !== undefined)
+        conflict(line, token,
+          `Directive conflict: this file forbids \`${token}\`, but ${parent.rel}:${pLine} requires it. The nested file wins for its subtree — if that override is intentional, suppress with <!-- drift-ignore -->`);
+    }
+    // Verbatim duplication of ancestor lines burns the shared byte/token
+    // budget twice for zero new information.
+    const parentLines = new Set<string>();
+    for (const anc of chain) for (const l of longLines(anc.content).keys()) parentLines.add(l);
+    const dup = [...longLines(rc.content)].filter(([l]) => parentLines.has(l));
+    const dupBytes = dup.reduce((n, [l]) => n + Buffer.byteLength(l, "utf8"), 0);
+    if (dup.length >= 5 && dupBytes >= 400)
+      push("duplicate-instructions", rc.rel, dup[0][1],
+        `${dup.length} long lines (~${dupBytes} bytes) are copied verbatim from ancestor rule files (${chain.map((c) => c.rel).join(", ")}): the agent already receives them via inheritance, so they only burn budget. Delete the copies`,
+        `${dup.length} duplicated lines`);
+  }
+  diagnostics.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
   return { diagnostics, filesChecked: files.length };
 }
 
@@ -776,6 +1007,59 @@ export function formatText(result: LintResult): string {
     (d) => `${d.file}:${d.line}  ${d.severity}  ${d.rule}  ${d.message}`);
   lines.push(`\n${result.diagnostics.length} problem(s) in ${result.filesChecked} rule file(s)`);
   return lines.join("\n");
+}
+
+const RULE_METADATA: Record<RuleId, { name: string; short: string; help: string }> = {
+  "dead-link": { name: "DeadLink", short: "Markdown link target does not exist", help: "Fix the link target or remove the link; relative links are resolved against the rule file and the repo root." },
+  "missing-script": { name: "MissingScript", short: "Referenced package script is not defined", help: "Define the script in the relevant package.json or update the rule file to the renamed script." },
+  "missing-path": { name: "MissingPath", short: "Referenced path exists nowhere in the repo", help: "Update the path, or suppress with <!-- drift-ignore --> / ignorePaths if it is an example or a file users create." },
+  "unreadable-file": { name: "UnreadableFile", short: "Rule file could not be read", help: "Check file permissions and symlink targets." },
+  "oversized-instructions": { name: "OversizedInstructions", short: "AGENTS.md chain exceeds the byte budget agents load", help: "Trim the chain, move detail into nested files, or raise project_doc_max_bytes and maxInstructionBytes to match." },
+  "token-budget": { name: "TokenBudget", short: "Rule file exceeds the estimated-token budget", help: "Trim the file or raise maxRuleFileTokens if the per-turn cost is deliberate." },
+  "shadowed-rule-file": { name: "ShadowedRuleFile", short: "AGENTS.md shadowed by AGENTS.override.md", help: "Codex reads only the override in that directory; merge or delete the shadowed file." },
+  "conflicting-directive": { name: "ConflictingDirective", short: "Nested rule file contradicts an ancestor directive", help: "Align the directives, or suppress with <!-- drift-ignore --> if the override is intentional." },
+  "duplicate-instructions": { name: "DuplicateInstructions", short: "Nested rule file copies ancestor lines verbatim", help: "Delete the copies; inheritance already delivers them and they burn the shared budget twice." },
+};
+
+/**
+ * SARIF 2.1.0 log for GitHub code scanning / any SARIF consumer.
+ * Rule ids are stable; errors map to `error`, warnings to `warning`
+ * (budget/structural findings never flood the Security tab as errors
+ * unless you promote them in config).
+ */
+export function formatSarif(result: LintResult, options: { version?: string } = {}): Record<string, unknown> {
+  const usedRules = [...new Set(result.diagnostics.map((d) => d.rule))];
+  return {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [{
+      tool: { driver: {
+        name: "drift-linter",
+        ...(options.version ? { version: options.version, semanticVersion: options.version } : {}),
+        informationUri: "https://github.com/guanyy07/drift-linter",
+        rules: usedRules.map((id) => ({
+          id, name: RULE_METADATA[id].name,
+          shortDescription: { text: RULE_METADATA[id].short },
+          help: { text: RULE_METADATA[id].help },
+          defaultConfiguration: { level: DEFAULT_SEVERITY[id] === "error" ? "error" : "warning" },
+        })),
+      } },
+      results: result.diagnostics.map((d) => ({
+        ruleId: d.rule,
+        level: d.severity === "error" ? "error" : "warning",
+        message: { text: d.message },
+        locations: [{ physicalLocation: {
+          artifactLocation: { uri: d.file },
+          region: { startLine: Math.max(1, d.line) },
+        } }],
+        partialFingerprints: {
+          "drift-linter/v1": createHash("sha256")
+            .update(`${d.file}\0${d.line}\0${d.rule}\0${d.reference}`).digest("hex").slice(0, 16),
+        },
+      })),
+      properties: { filesChecked: result.filesChecked },
+    }],
+  };
 }
 
 // ---------------------------------------------------------------- compile
