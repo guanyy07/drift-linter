@@ -1,0 +1,24 @@
+name: drift-linter
+description: Lint AI agent rule files (AGENTS.md, CLAUDE.md, Cursor rules, ...) for dead path references and missing package scripts.
+author: drift-linter contributors
+branding:
+  icon: git-pull-request
+  color: orange
+inputs:
+  path:
+    description: Repository path to lint
+    required: false
+    default: "."
+  fail-on:
+    description: "Severity threshold that fails the job: error or warn"
+    required: false
+    default: "error"
+  version:
+    description: drift-linter version to run via npx (npm dist-tag or semver)
+    required: false
+    default: "latest"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: npx --yes "drift-linter@${{ inputs.version }}" "${{ inputs.path }}" --fail-on "${{ inputs.fail-on }}"

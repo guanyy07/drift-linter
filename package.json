@@ -1,0 +1,50 @@
+{
+  "name": "drift-linter",
+  "version": "0.2.0",
+  "description": "Lint AGENTS.md / CLAUDE.md / GEMINI.md / Cursor rules against the real repo: dead path references and missing package scripts. Compile one source rules file to every agent format.",
+  "type": "module",
+  "bin": {
+    "drift-linter": "dist/src/cli.js"
+  },
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/src",
+    "action.yml"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test \"dist/test/*.test.js\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "agents-md",
+    "claude-md",
+    "gemini-md",
+    "cursor-rules",
+    "copilot-instructions",
+    "ai-agents",
+    "coding-agent",
+    "linter",
+    "drift",
+    "monorepo",
+    "ci",
+    "github-action"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "^5.5.0"
+  }
+}

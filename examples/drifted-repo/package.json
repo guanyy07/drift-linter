@@ -1,0 +1,6 @@
+{
+  "name": "example-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "dev": "node src/agents/index.js", "lint": "node --check src/agents/index.js", "test": "node --test" }
+}
