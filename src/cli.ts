@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   COMPILE_TARGETS, ConfigError, applyBaseline, applyChangedOnly, applyFixes, buildBaseline,
-  compileRules, formatSarif, formatText, lintRepo, parseBaseline, parseGitRenames,
+  compileRules, formatJunit, formatSarif, formatText, lintRepo, parseBaseline, parseGitRenames,
   serializeBaseline,
 } from "./index.js";
 
@@ -22,6 +22,9 @@ Usage:
 Lint options:
   --json                  Print diagnostics as JSON
   --sarif                 Print SARIF 2.1.0 (GitHub code scanning)
+  --junit                 Print JUnit XML (GitLab/Jenkins/Azure DevOps test
+                          reports); warnings below --fail-on are <skipped/>,
+                          so the XML agrees with the exit code
   --fail-on error|warn    Exit 1 on warnings too (default: error)
   --config <path>         Config file (default: <repoPath>/.drift-linter.json)
   --baseline <path>       Baseline file (default: <repoPath>/.drift-baseline.json
@@ -72,7 +75,7 @@ interface Parsed {
   flags: Map<string, string | true>;
 }
 const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline", "--since"]);
-const BOOL_FLAGS = new Set(["--json", "--sarif", "--force", "--check", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--junit", "--force", "--check", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -246,13 +249,14 @@ function main(): number {
     if (flags.has("--force") || flags.has("--check") || flags.has("--out") || flags.has("--targets"))
       throw new UsageError("--force/--check/--out/--targets only apply with --compile");
     if (positional.length > 1) throw new UsageError(`unexpected argument: ${positional[1]}`);
-    const failOn = (flags.get("--fail-on") as string | undefined) ?? "error";
+    const failOn = ((flags.get("--fail-on") as string | undefined) ?? "error") as "error" | "warn";
     if (failOn !== "error" && failOn !== "warn")
       throw new UsageError(`--fail-on must be "error" or "warn", got "${failOn}"`);
     const root = positional[0] ?? ".";
     if (!existsSync(root)) throw new UsageError(`path does not exist: ${root}`);
-    if (flags.has("--json") && flags.has("--sarif"))
-      throw new UsageError("--json and --sarif are mutually exclusive");
+    const formats = ["--json", "--sarif", "--junit"].filter((f) => flags.has(f));
+    if (formats.length > 1)
+      throw new UsageError(`${formats.join(" and ")} are mutually exclusive`);
     const configPath = flags.get("--config") as string | undefined;
     let full = lintRepo(root, { configPath });
     // Dead paths get rename suggestions: only then is git history worth
@@ -265,8 +269,8 @@ function main(): number {
     }
     if (flags.has("--fix")) {
       if (flags.has("--update-baseline") || flags.has("--changed-only") ||
-          flags.has("--since") || flags.has("--json") || flags.has("--sarif"))
-        throw new UsageError("--fix cannot combine with --update-baseline/--changed-only/--since/--json/--sarif");
+          flags.has("--since") || flags.has("--json") || flags.has("--sarif") || flags.has("--junit"))
+        throw new UsageError("--fix cannot combine with --update-baseline/--changed-only/--since/--json/--sarif/--junit");
       const outcome = applyFixes(resolve(root), full);
       for (const f of outcome.applied)
         console.log(`fixed ${f.file}:${f.line}  ${f.from} -> ${f.to}` +
@@ -286,8 +290,8 @@ function main(): number {
     if (flags.has("--update-baseline")) {
       if (flags.has("--changed-only") || flags.has("--since"))
         throw new UsageError("--update-baseline records the full picture; it cannot combine with --changed-only/--since");
-      if (flags.has("--json") || flags.has("--sarif"))
-        throw new UsageError("--update-baseline cannot combine with --json/--sarif");
+      if (flags.has("--json") || flags.has("--sarif") || flags.has("--junit"))
+        throw new UsageError("--update-baseline cannot combine with --json/--sarif/--junit");
       const baseline = buildBaseline(full);
       writeFileSync(baselinePath, serializeBaseline(baseline));
       console.log(
@@ -318,7 +322,8 @@ function main(): number {
       result = outcome.result;
       changedNote = { changedFiles: changed.length, hidden: outcome.hidden.length };
     }
-    if (flags.has("--sarif")) console.log(JSON.stringify(formatSarif(result, { version: VERSION }), null, 2));
+    if (flags.has("--junit")) console.log(formatJunit(result, { failOn }));
+    else if (flags.has("--sarif")) console.log(JSON.stringify(formatSarif(result, { version: VERSION }), null, 2));
     else if (flags.has("--json"))
       console.log(JSON.stringify({
         ...result,

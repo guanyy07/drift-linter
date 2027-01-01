@@ -2632,6 +2632,104 @@ export function formatSarif(result: LintResult, options: { version?: string } = 
   };
 }
 
+export interface JunitOptions {
+  /**
+   * Severity threshold that fails the run — the same threshold the CLI
+   * exit code uses (`--fail-on`, default `"error"`). Diagnostics below
+   * it are reported as `<skipped/>`, never `<failure/>`, so a CI that
+   * judges by the XML agrees with one that judges by the exit code.
+   */
+  failOn?: Severity;
+}
+
+/** Replace characters XML 1.0 forbids (controls, lone surrogates, FFFE/FFFF) with U+FFFD. */
+function xmlSafe(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    const legal = cp === 0x9 || cp === 0xa || cp === 0xd ||
+      (cp >= 0x20 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) ||
+      (cp >= 0x10000 && cp <= 0x10ffff);
+    out += legal ? ch : "\uFFFD";
+  }
+  return out;
+}
+/** Truncate by code point (never splitting a surrogate pair), marking the cut. */
+function xmlTruncate(value: string, max: number): string {
+  const chars = Array.from(value);
+  return chars.length <= max ? value : `${chars.slice(0, max).join("")}… [truncated]`;
+}
+const xmlEscapeText = (value: string): string =>
+  xmlSafe(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** Attribute value: single line (whitespace collapsed), length-capped, fully escaped. */
+const xmlAttr = (value: string): string =>
+  xmlEscapeText(xmlTruncate(value.replace(/\s+/g, " ").trim(), 500))
+    .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+
+/**
+ * JUnit XML report for CI test-report consumers (GitLab, Jenkins,
+ * Azure DevOps) — the counterpart to SARIF for GitHub code scanning.
+ * One `<testcase>` per diagnostic: `classname` is the rule file and
+ * `name` is `rule: reference`, deliberately without the line number so
+ * CI history/flakiness attribution survives edits that move a problem
+ * up or down the file (the line lives in the failure body). Identical
+ * (file, rule, reference) diagnostics are disambiguated with a ` (#n)`
+ * occurrence suffix, mirroring baseline identity. A clean run emits a
+ * single passing testcase so "no tests found" never masks a green run.
+ * Diagnostics at/above `failOn` are `<failure/>`; warnings below the
+ * threshold are `<skipped/>` with the full diagnostic in `system-out`,
+ * so they stay visible without turning the report red when the CLI
+ * exits 0. Counts are derived from the emitted testcases.
+ */
+export function formatJunit(result: LintResult, options: JunitOptions = {}): string {
+  const failOn = options.failOn ?? "error";
+  const seen = new Map<string, number>();
+  const cases: Array<{ kind: "failure" | "skipped" | "passed"; xml: string }> =
+    result.diagnostics.map((d) => {
+    const key = `${d.file}\0${d.rule}\0${d.reference}`;
+    const occurrence = (seen.get(key) ?? 0) + 1;
+    seen.set(key, occurrence);
+    const name = `${d.rule}: ${d.reference}${occurrence > 1 ? ` (#${occurrence})` : ""}`;
+    const failing = failOn === "warn" || d.severity === "error";
+    const summary = `${d.file}:${d.line}  ${d.severity}  ${d.rule}  ${d.message}`;
+    const body = xmlEscapeText(xmlTruncate([
+      summary,
+      `reference: ${d.reference}`,
+      ...(d.symbol ? [`symbol: ${d.symbol}`] : []),
+      ...(d.suggestion ? [`suggestion: ${d.suggestion} (${d.suggestionSource})`] : []),
+      ...(d.fix ? [`fix: ${d.fix} (apply with --fix)`] : []),
+      RULE_METADATA[d.rule].help,
+    ].join("\n"), 4000));
+    const inner = failing
+      ? `      <failure message="${xmlAttr(summary)}" type="${xmlAttr(d.rule)}">${body}</failure>`
+      : `      <skipped message="${xmlAttr(`${summary} — below --fail-on ${failOn}, not failing`)}"/>\n` +
+        `      <system-out>${body}</system-out>`;
+    return { kind: failing ? "failure" as const : "skipped" as const, xml:
+      `    <testcase classname="${xmlAttr(d.file)}" name="${xmlAttr(name)}" time="0">\n${inner}\n    </testcase>` };
+  });
+  if (!cases.length)
+    cases.push({ kind: "passed" as const, xml:
+      `    <testcase classname="drift-linter" name="no drift" time="0">\n` +
+      `      <system-out>${xmlEscapeText(
+        `drift-linter: OK (${result.filesChecked} rule file(s) checked, no drift)`)}</system-out>\n    </testcase>` });
+  const tests = cases.length;
+  const failures = cases.filter((c) => c.kind === "failure").length;
+  const skipped = cases.filter((c) => c.kind === "skipped").length;
+  const counts = `tests="${tests}" failures="${failures}" errors="0" skipped="${skipped}"`;
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuites ${counts}>`,
+    `  <testsuite name="drift-linter" ${counts} time="0">`,
+    `    <properties>`,
+    `      <property name="filesChecked" value="${result.filesChecked}"/>`,
+    `      <property name="failOn" value="${failOn}"/>`,
+    `    </properties>`,
+    ...cases.map((c) => c.xml),
+    `  </testsuite>`,
+    `</testsuites>`,
+  ].join("\n");
+}
+
 // ---------------------------------------------------------------- compile
 
 export const COMPILE_TARGETS = [

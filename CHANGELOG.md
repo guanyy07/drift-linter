@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- JUnit XML output (`--junit`, printed to stdout like `--json` /
+  `--sarif`, mutually exclusive with both): one `<testcase>` per
+  diagnostic for GitLab / Jenkins / Azure DevOps test reports, which
+  SARIF (GitHub code scanning only) does not reach. `classname` is the
+  rule file and `name` is `rule: reference` with no line number, so CI
+  history attribution survives edits that move a problem (identical
+  diagnostics get a ` (#n)` occurrence suffix; the line lives in the
+  failure body). A clean run emits a single passing testcase.
+  `--fail-on` semantics are shared with the exit code: diagnostics at
+  or above the threshold are `<failure/>`, warnings below it are
+  `<skipped/>` with the full diagnostic in `system-out`, so the XML
+  never turns CI red when the CLI exits 0. XML-unsafe text is escaped
+  and sanitised (XML 1.0-illegal controls, lone surrogates and
+  FFFE/FFFF replaced, no CDATA, attributes single-line and
+  length-capped without splitting surrogate pairs); counts are
+  derived from the emitted testcases. Composes with baseline /
+  changed-only; refused with `--fix` / `--update-baseline`. The
+  composite Action's `format` input gains `junit`. Library:
+  `formatJunit(result, { failOn })`.
 - Symbol-level checks: a `path#symbol` reference in a code span, link
   or `@import` (`src/index.ts#createAgent`, `#default` for the default
   export) is verified against the file's actual exports — new

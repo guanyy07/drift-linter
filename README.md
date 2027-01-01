@@ -34,7 +34,7 @@ format so the copies cannot drift from each other either.
 
 > **Release status:** npm latest is **1.0.0**. This README describes the
 > unreleased **1.1.0** on `main` — symbol checks, the structural/budget
-> rules, SARIF, baseline / changed-only mode, `--fix`, and turbo/nx /
+> rules, SARIF, JUnit XML, baseline / changed-only mode, `--fix`, and turbo/nx /
 > pnpm-workspace awareness are not in the npm 1.0.0 package yet (the
 > publish is pending npm Trusted Publishing setup; see
 > [CHANGELOG.md](./CHANGELOG.md)). Until it lands, run those from a
@@ -50,6 +50,7 @@ npx drift-linter .                  # lint the current repo
 npx drift-linter . --fail-on warn   # strict: warnings fail too
 npx drift-linter . --json           # machine-readable diagnostics
 npx drift-linter . --sarif > drift.sarif  # GitHub code scanning
+npx drift-linter . --junit > drift-junit.xml  # GitLab/Jenkins/Azure test reports
 ```
 
 Real output, from the intentionally drifted repo in [`examples/`](./examples).
@@ -398,7 +399,55 @@ Or the bundled composite GitHub Action:
 ```
 
 The action builds itself from source at the pinned ref, so it does not
-depend on an npm publish.
+depend on an npm publish. Its `format` input accepts `text` (default),
+`json`, `sarif` and `junit`.
+
+### JUnit XML for GitLab / Jenkins / Azure DevOps
+
+SARIF only reaches GitHub code scanning; `--junit` prints a JUnit XML
+report to stdout for the test-report ecosystems. One `<testcase>` per
+diagnostic (`classname` = rule file, `name` = `rule: reference` — no
+line number, so CI history attribution survives edits that move a
+problem; the line is in the failure body; identical diagnostics get a
+` (#n)` suffix). A clean run emits one passing testcase. Diagnostics
+at or above `--fail-on` are `<failure/>`; warnings below the threshold
+are `<skipped/>` with the full diagnostic in `system-out`, so a CI
+judging by the XML agrees with the exit code instead of turning red
+on warnings the CLI tolerated. It composes with the baseline and
+changed-only modes (only reported diagnostics appear) and is mutually
+exclusive with `--json` / `--sarif`. Library: `formatJunit(result,
+{ failOn })`.
+
+GitLab (`.gitlab-ci.yml`):
+
+```yaml
+drift-linter:
+  script:
+    - npx drift-linter . --junit > drift-junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: drift-junit.xml
+```
+
+Jenkins (declarative pipeline):
+
+```groovy
+stage('drift-linter') {
+  steps {
+    sh 'npx drift-linter . --junit > drift-junit.xml || true'
+  }
+  post {
+    always { junit 'drift-junit.xml' }
+  }
+}
+```
+
+Azure DevOps: run with `--junit > drift-junit.xml`, then publish with
+`PublishTestResults@2` (`testResultsFormat: JUnit`). Note the shell
+redirect still receives the report when drift fails the step (exit 1);
+use `when: always` / `post { always }` / `condition: always()` so the
+report is published on failure too — that is when you need it.
 
 ## Validated on real repositories
 
@@ -546,6 +595,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 - [x] `pnpm-workspace.yaml` globs
 - [x] Symbol-level checks (does `src/index.ts` still export `foo`?)
 - [x] SARIF output for GitHub code scanning (`--sarif`)
+- [x] JUnit XML output for GitLab/Jenkins/Azure DevOps test reports (`--junit`)
 
 ## Contributing
 

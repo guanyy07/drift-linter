@@ -14,7 +14,7 @@ inputs:
     required: false
     default: "error"
   format:
-    description: "Output format: text, json or sarif"
+    description: "Output format: text, json, sarif or junit"
     required: false
     default: "text"
   since:
@@ -42,5 +42,6 @@ runs:
           text)  node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" ;;
           json)  node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --json ;;
           sarif) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --sarif ;;
-          *) echo "::error::format must be text, json or sarif"; exit 2 ;;
+          junit) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --junit ;;
+          *) echo "::error::format must be text, json, sarif or junit"; exit 2 ;;
         esac

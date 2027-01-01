@@ -5,7 +5,7 @@
 Drift Linter makes **zero network calls** and collects **zero
 telemetry**. It has zero runtime dependencies (Node standard library
 only). Linting reads rule files, `package.json` files and the repo tree
-from disk and prints diagnostics; `--json` / `--sarif` print to stdout.
+from disk and prints diagnostics; `--json` / `--sarif` / `--junit` print to stdout.
 Modes that write files, each only where you point them: `--compile`
 (to the `--out` directory; refuses to overwrite differing files without
 `--force`), `--fix` (rewrites git-confirmed renamed references in rule
@@ -17,7 +17,7 @@ the library itself never shells out.
 Consequences worth stating plainly:
 
 - Your rule files and repo layout never leave the machine / CI runner.
-- SARIF output contains file paths, line numbers, rule ids and the
+- SARIF / JUnit output contains file paths, line numbers, rule ids and the
   diagnostic messages (which quote the referenced path/script names) —
   review it like any other CI artifact before uploading it to code
   scanning on a private repo.
