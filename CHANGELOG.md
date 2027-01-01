@@ -8,6 +8,31 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Make target checks: `make build test` in a code span/fence is now a
+  `missing-script` reference resolved against the Makefile GNU make
+  would read (`GNUmakefile` > `makefile` > `Makefile`, first present
+  only) — previously a renamed target in a non-JS repo linted clean
+  while `make deploy` failed with "No rule to make target". Untargeted
+  references check every Makefile on the ancestor chain from the rule
+  file to the repo root; `make -C sub test` / `cd sub && make test`
+  scope to exactly that directory (the root Makefile cannot mask sub
+  drift) and `make -f Makefile.ci release` names the file. Flags
+  (`-j4`, `-j 4`, combined booleans), variable assignments anywhere on
+  the line (quoted values included) and multiple targets parse;
+  `gmake` counts too. Precision guards, mirroring turbo/nx: prose
+  "make test" is a verb phrase, not a command; file targets
+  (`make app.o`) are skipped (pattern/implicit rules may build them);
+  no Makefile in scope means no flag (it may be generated, e.g.
+  autotools); literal `include`s are followed (cycle-safe) while
+  glob/variable/missing includes, variable-expanded target lists
+  (`$(TARGETS):`) and `$(eval ...)` make the file unverifiable and
+  nothing is flagged. `.PHONY` names, pattern rules (`test-%:`), an
+  existing same-name file and implicit-rule sources (`make prog` ←
+  `prog.c`) satisfy a reference. Composes with baseline /
+  changed-only (a Makefile edit touches missing targets) /
+  `ignoreScripts` / severity config like other scripts. Library:
+  references carry `runner: "make"` (and `makefile` for `-f`).
+
 - GitLab Code Quality output (`--codequality`, printed to stdout like
   `--json` / `--sarif` / `--junit` / `--github`, mutually exclusive
   with all four): a JSON array in the Code Climate subset GitLab

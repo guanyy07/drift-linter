@@ -159,7 +159,7 @@ pass `./init`.
 | Rule | Default severity | What it means |
 | --- | --- | --- |
 | `dead-link` | `error` | A Markdown link target does not exist (relative to the rule file or the repo root). Strict, because links have defined semantics. Links escaping the repo root are treated as sibling-checkout references and skipped, unless the target exists inside the repo (one `../` too many). |
-| `missing-script` | `error` | A referenced `npm`/`pnpm`/`yarn`/`bun` script — or a `turbo` task / `nx` target — is not defined where it should be (see monorepo resolution below). |
+| `missing-script` | `error` | A referenced `npm`/`pnpm`/`yarn`/`bun` script — or a `turbo` task / `nx` target / `make` target — is not defined where it should be (see monorepo resolution below). |
 | `missing-symbol` | `error` | A `path#symbol` reference (`src/index.ts#createAgent`) names an export the file no longer has — or a symbol in a non-JS/TS source file, which cannot be verified. Opt-in syntax, so an error by default; anything the static scan cannot decide is never flagged (see [symbol-level checks](#symbol-level-checks)). |
 | `oversized-instructions` | `warn` | The AGENTS.md chain (root → nested, `AGENTS.override.md` wins its directory) exceeds the 32 KiB budget Codex loads by default (`project_doc_max_bytes`): the tail is truncated and deeper files can be dropped entirely. Reported once, where the chain first crosses. Raise `maxInstructionBytes` if you raised the Codex limit. |
 | `token-budget` | `warn` | A rule file exceeds ~4,000 estimated tokens (CJK ≈ 1 token/char, else ~4 chars/token — an estimate, not a tokenizer). It is paid on every agent turn. `maxRuleFileTokens` configures it; `0` disables. |
@@ -765,6 +765,23 @@ when `nx.json` declares plugins, unlisted targets are never flagged
 because plugins infer targets from config files. Unknown
 filters/projects are never flagged either.
 
+**What about `make test` in a non-JS repo?**
+Checked too. `make build test`, `make -C packages/api test`,
+`make -f Makefile.ci release` and `cd sub && make build` (code spans
+and fences only — in prose "make test" is a verb phrase) resolve
+against the Makefile GNU make would read (`GNUmakefile` before
+`makefile` before `Makefile`): an untargeted reference checks every
+Makefile on the ancestor chain from the rule file to the repo root,
+`-C`/`cd` scope to exactly that directory, and `-f` names the file.
+Literal `include`s are followed; `.PHONY` names, pattern rules
+(`test-%:`), an existing file of the same name and implicit-rule
+sources (`make prog` ← `prog.c`) all satisfy a reference. Never
+flagged: file targets (`make app.o`, `make dist/app` — pattern and
+implicit rules may build them), a directory with no Makefile at all
+(it may be generated, e.g. by autotools), and Makefiles whose target
+set cannot be enumerated statically (variable-expanded target lists,
+`$(eval ...)`, glob/variable/missing `include`s).
+
 **Why wasn't a missing export behind `export * from "some-package"` flagged?**
 Because it cannot be decided offline: the package may well export it.
 Relative `export * from "./impl"` chains *are* followed and checked;
@@ -792,7 +809,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 - [x] Git-aware rename detection: suggest the replacement path for a dead
       reference, with a safe `--fix` for unambiguous 1:1 renames
 - [x] `--changed-only` / `--since <ref>` and baseline mode for incremental adoption
-- [x] Task-runner awareness (`turbo`, `nx`)
+- [x] Task-runner awareness (`turbo`, `nx`, `make` targets)
 - [x] `pnpm-workspace.yaml` globs
 - [x] Symbol-level checks (does `src/index.ts` still export `foo`?)
 - [x] SARIF output for GitHub code scanning (`--sarif`)

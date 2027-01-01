@@ -393,8 +393,10 @@ export interface Reference {
   scope?: ScriptScope;
   /** Script referenced without `run` (`pnpm tsx`): may be a dependency binary, not a script. */
   runless?: boolean;
-  /** Task-runner reference (`turbo run build`, `nx run app:test`): value is the task/target name. */
-  runner?: "turbo" | "nx";
+  /** Task-runner reference (`turbo run build`, `nx run app:test`, `make test`): value is the task/target name. */
+  runner?: "turbo" | "nx" | "make";
+  /** Explicit makefile from `make -f <file>`, as written. */
+  makefile?: string;
 }
 
 const MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
@@ -504,6 +506,81 @@ function parseNx(args: string[], line: number, allowRunless: boolean): Reference
   return mk(sub, project ? { type: "package", target: project } : { type: "fanout" });
 }
 
+/**
+ * Make targets: `make build test`, `make -C packages/api test`,
+ * `make -f Makefile.ci release`, `make FOO=bar -j4 test`. Every named
+ * target is a reference. Only code spans/fences count (`allowRunless`):
+ * in prose "make test" is as likely a verb phrase as a command, the
+ * same reason run-less scripts need a code span. File targets are
+ * skipped — a name with a `.` or `/` (`make app.o`, `make dist/app`)
+ * can be built by pattern/implicit rules we do not model, and flagging
+ * it would false-positive; plain names (`test`, `db-migrate`) are the
+ * documented-command shape AGENTS.md files actually use. Variable
+ * assignments may appear anywhere on the line and are not targets.
+ */
+const MAKE_TARGET = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+/** Make flags that consume the next token as their value. */
+const MAKE_VALUE_FLAGS = new Set([
+  "-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir",
+  "-o", "--old-file", "--assume-old", "-W", "--what-if", "--new-file",
+  "--assume-new", "-E", "--eval", "--output-sync",
+]);
+function parseMake(args: string[], line: number, allowRunless: boolean, cdDir: string | null): Reference[] {
+  if (!allowRunless) return [];
+  let dir: string | null = cdDir;
+  let makefile: string | undefined;
+  const targets: string[] = [];
+  let flagsDone = false;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (!flagsDone && a === "--") { flagsDone = true; continue; }
+    if (!flagsDone && a.startsWith("-") && a !== "-") {
+      const eq = a.match(/^(--directory|--file|--makefile)=(.+)$/);
+      if (eq) {
+        if (eq[1] === "--directory") dir = dir && dir !== "~" ? `${dir}/${eq[2]}` : eq[2];
+        else makefile = eq[2];
+        continue;
+      }
+      if (MAKE_VALUE_FLAGS.has(a)) {
+        const v = args[++k];
+        if (v !== undefined) {
+          if (a === "-C" || a === "--directory")
+            dir = dir && dir !== "~" ? `${dir}/${v}` : v;
+          else if (a === "-f" || a === "--file" || a === "--makefile") makefile = v;
+        }
+        continue;
+      }
+      // Attached short-flag values: `-Csub`, `-fMakefile.ci`, `-j4`;
+      // combined booleans (`-sBk`) carry no value and are skipped whole.
+      const attached = a.match(/^-[A-Za-z]*?([Cf])(.+)$/);
+      if (attached && !a.startsWith("--")) {
+        if (attached[1] === "C") dir = dir && dir !== "~" ? `${dir}/${attached[2]}` : attached[2];
+        else makefile = attached[2];
+        continue;
+      }
+      // `-j`/`-l` (and long forms) take an optional numeric value:
+      // `make -j 4 test` is jobs=4, but `make -j test` is the target.
+      if (/^(-j|-l|--jobs|--load-average)$/.test(a) && /^\d+(\.\d+)?$/.test(args[k + 1] ?? "")) k++;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+      // A quoted assignment value may contain spaces the tokeniser split
+      // (`make MSG="hello world" test`): swallow through the closing
+      // quote so `world` is not read as a target.
+      const q = a.match(/=(["'])/)?.[1];
+      if (q && a.split(q).length % 2 === 0)
+        while (k + 1 < args.length && !args[++k].includes(q)) { /* inside quotes */ }
+      continue;
+    }
+    if (MAKE_TARGET.test(a)) targets.push(a);
+  }
+  const scope: ScriptScope = dir ? { type: "dir", dir } : { type: "default" };
+  return targets.map((value) => ({
+    kind: "script" as const, value, line, scope, runner: "make" as const,
+    ...(makefile ? { makefile } : {}),
+  }));
+}
+
 /** Parse one shell-ish command segment; returns script/task references (possibly several). */
 function parseCommand(segment: string, line: number, cdDir: string | null, allowRunless: boolean): Reference[] {
   const tokens = segment.trim().split(/\s+/).map((t) => t.replace(/^['"`(]+|['"`,;)]+$/g, "")).filter(Boolean);
@@ -516,6 +593,8 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   const mgr = tokens[i];
   if (mgr === "turbo") return parseTurbo(tokens.slice(i + 1), line, allowRunless);
   if (mgr === "nx") return parseNx(tokens.slice(i + 1), line, allowRunless);
+  if (mgr === "make" || mgr === "gmake")
+    return parseMake(tokens.slice(i + 1), line, allowRunless, cdDir);
   if (!mgr || !MANAGERS.has(mgr)) return [];
   let scope: ScriptScope = cdDir ? { type: "dir", dir: cdDir } : { type: "default" };
   const args = tokens.slice(i + 1);
@@ -1601,6 +1680,109 @@ function nearestPkg(root: string, dir: string, cache?: PkgCache): Pkg | null {
 }
 
 /**
+ * Make targets from a Makefile, for `make <target>` references — the
+ * non-JS counterpart of `missing-script`: AGENTS.md files in C/Go/Rust
+ * repos document `make test` / `make build`, and a renamed target is
+ * exactly the drift this linter exists to catch. Precision rules,
+ * mirroring turbo/nx: anything that could define a target we cannot
+ * enumerate makes the file `unverifiable` and nothing is flagged —
+ * a variable-expanded target list (`$(TARGETS):`), `$(eval ...)`, or an
+ * `include` we cannot follow literally (glob/variable/missing; literal
+ * existing includes are followed, cycle-safe). Targets inside
+ * conditionals are collected anyway (collecting can only miss drift,
+ * never invent it). `.PHONY:` prerequisites count as defined: GNU make
+ * exits 0 for a phony target with no recipe. Pattern rules (`test-%:`)
+ * are kept as patterns and satisfy matching names.
+ */
+interface MakeInfo {
+  targets: Set<string>;
+  patterns: string[];
+  unverifiable: boolean;
+}
+/** GNU make's search order: the first of these present wins, the rest are ignored. */
+const MAKEFILE_NAMES = ["GNUmakefile", "makefile", "Makefile"];
+
+function parseMakefile(file: string, seen: Set<string>, depth: number): MakeInfo {
+  const info: MakeInfo = { targets: new Set(), patterns: [], unverifiable: false };
+  let content: string;
+  try { content = readFileSync(file, "utf8"); }
+  catch { info.unverifiable = true; return info; }
+  // Join continuation lines first (a target list may wrap); recipes are
+  // tab-led and dropped below either way.
+  const lines = content.replace(/\\\r?\n/g, " ").split("\n");
+  let inDefine = false;
+  for (const rawLine of lines) {
+    if (rawLine.startsWith("\t")) continue; // recipe
+    // Strip comments (`#` unless escaped); recipe lines already gone.
+    const line = rawLine.replace(/(?<!\\)#.*$/, "").trim();
+    if (!line) continue;
+    if (inDefine) { if (/^endef\b/.test(line)) inDefine = false; continue; }
+    if (/^define\b/.test(line)) { inDefine = true; continue; }
+    const include = line.match(/^(-?include|sinclude)\s+(.+)$/);
+    if (include) {
+      for (const inc of include[2].split(/\s+/).filter(Boolean)) {
+        if (/[$*?[\]]/.test(inc) || depth >= 8) { info.unverifiable = true; continue; }
+        const incPath = resolve(dirname(file), inc);
+        if (!existsSync(incPath) || !statSync(incPath).isFile()) {
+          // A missing include may be generated before make runs
+          // (configure output); its targets are unknowable here.
+          info.unverifiable = true;
+          continue;
+        }
+        if (seen.has(incPath)) continue;
+        seen.add(incPath);
+        const sub = parseMakefile(incPath, seen, depth + 1);
+        for (const t of sub.targets) info.targets.add(t);
+        info.patterns.push(...sub.patterns);
+        if (sub.unverifiable) info.unverifiable = true;
+      }
+      continue;
+    }
+    if (line.includes("$(eval") || line.includes("${eval")) { info.unverifiable = true; continue; }
+    // Variable assignment (`VAR =`, `:=`, `::=`, `?=`, `+=`, `!=`, with
+    // export/override/private prefixes). A target-specific assignment
+    // (`test: VAR = x`) does not match: after `test:` comes a name, not
+    // `=` — it falls through to the rule parse and `test` counts.
+    if (/^(?:export\s+|override\s+|private\s+|unexport\s+)*[A-Za-z0-9_.-]+\s*(?:::?=|\?=|\+=|!=|=)/.test(line))
+      continue;
+    if (/^(?:ifeq|ifneq|ifdef|ifndef|else|endif|vpath|unexport|export)\b/.test(line)) continue;
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const lhs = line.slice(0, colon).trim();
+    if (!lhs) continue;
+    if (lhs === ".PHONY") {
+      // Prerequisites of .PHONY are defined names (see header comment);
+      // a variable there could name anything.
+      const rhs = line.slice(colon + 1).replace(/^:/, "");
+      for (const t of rhs.split(/\s+/).filter(Boolean)) {
+        if (t.includes("$")) info.unverifiable = true;
+        else info.targets.add(t);
+      }
+      continue;
+    }
+    if (lhs.startsWith(".")) continue; // other special targets define no plain names
+    for (const t of lhs.split(/\s+/).filter(Boolean)) {
+      if (t.includes("$")) info.unverifiable = true; // `$(TARGETS):`, `build-$(ENV):`
+      else if (t.includes("%")) info.patterns.push(t);
+      else info.targets.add(t);
+    }
+  }
+  return info;
+}
+
+/** The Makefile GNU make would read in `dir`, or null when there is none. */
+function makefileIn(dir: string): string | null {
+  for (const name of MAKEFILE_NAMES) {
+    const p = join(dir, name);
+    try { if (statSync(p).isFile()) return p; } catch { /* absent */ }
+  }
+  return null;
+}
+
+/** Source extensions GNU make's implicit rules can build a bare name from (`make prog` ← prog.c). */
+const IMPLICIT_SOURCES = [".c", ".cc", ".cpp", ".C", ".o", ".s", ".S", ".f", ".F", ".y", ".l", ".sh"];
+
+/**
  * Suffix index of every path in the repo (files and directories), for
  * `missing-path`: rule files routinely reference paths relative to the
  * directory under discussion (`vs/workbench/browser/`, bare `interface.ts`
@@ -1932,6 +2114,7 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
   // Lazily collected task-runner facts (only repos that reference them pay).
   let turboTasks: Set<string> | null | undefined;
   let nxInfo: ReturnType<typeof collectNx> | undefined;
+  const makeCache = new Map<string, MakeInfo>();
 
   const scriptExists = (ref: Reference, ruleDir: string): boolean | null => {
     // Returns null when the reference cannot be resolved confidently (never flag).
@@ -1942,6 +2125,69 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
       // Run-less form (`pnpm tsx`) may invoke a dependency binary, not a script.
       return real.some((p) => p.scripts.has(ref.value) || (ref.runless && p.bins.has(ref.value)));
     };
+    if (ref.runner === "make") {
+      const infoFor = (file: string): MakeInfo => {
+        let info = makeCache.get(file);
+        if (!info) { info = parseMakefile(file, new Set([file]), 0); makeCache.set(file, info); }
+        return info;
+      };
+      // Does this Makefile (in `dir`) satisfy the target, refute it, or
+      // leave it undecidable? An existing file/dir of the same name is
+      // "up to date" for GNU make, and a same-stem source can be built
+      // by implicit rules — both satisfy without any rule.
+      const verdict = (dir: string, file: string): boolean | null => {
+        if (existsSync(join(dir, ref.value))) return true;
+        if (IMPLICIT_SOURCES.some((ext) => existsSync(join(dir, ref.value + ext)))) return true;
+        const info = infoFor(file);
+        if (info.targets.has(ref.value)) return true;
+        if (info.patterns.some((p) => {
+          const [pre, post] = p.split("%");
+          return ref.value.startsWith(pre) && ref.value.endsWith(post ?? "") &&
+            ref.value.length > pre.length + (post?.length ?? 0);
+        })) return true;
+        return info.unverifiable ? null : false;
+      };
+      const resolveDir = (d: string): string | null =>
+        d.includes("$") || d.startsWith("~") || d.startsWith("/") ? null
+        : existsSync(resolve(ruleDir, d)) ? resolve(ruleDir, d) : resolve(root, d);
+      if (ref.makefile) {
+        // `-f` is read relative to the `-C`/`cd` directory when given.
+        const base = scope.type === "dir" ? resolveDir(scope.dir) : ruleDir;
+        if (base === null || ref.makefile.includes("$") ||
+            ref.makefile.startsWith("/") || ref.makefile.startsWith("~")) return null;
+        const file = existsSync(resolve(base, ref.makefile))
+          ? resolve(base, ref.makefile) : resolve(root, ref.makefile);
+        if (!existsSync(file)) return null; // generated makefile: cannot judge
+        return verdict(dirname(file), file);
+      }
+      if (scope.type === "dir") {
+        const dir = resolveDir(scope.dir);
+        if (dir === null || !existsSync(dir)) return null;
+        const file = makefileIn(dir);
+        // No Makefile in the targeted dir: it may be generated
+        // (autotools) or the target built implicitly — never flag.
+        return file ? verdict(dir, file) : null;
+      }
+      // Untargeted: the command is run from the rule file's directory or
+      // the repo root, so every Makefile on that ancestor chain counts;
+      // any one defining the target satisfies it. No Makefile anywhere
+      // on the chain means a generated one may define it — no flag.
+      let sawMakefile = false;
+      let undecidable = false;
+      for (let dir = resolve(ruleDir); ; dir = dirname(dir)) {
+        const file = makefileIn(dir);
+        if (file) {
+          sawMakefile = true;
+          const v = verdict(dir, file);
+          if (v === true) return true;
+          if (v === null) undecidable = true;
+        }
+        if (dir === root) break;
+        const parent = dirname(dir);
+        if (parent === dir || !dir.startsWith(root)) break;
+      }
+      return sawMakefile && !undecidable ? false : null;
+    }
     if (ref.runner === "turbo") {
       turboTasks ??= collectTurboTasks(root, packages);
       if (turboTasks === null) return null; // unreadable turbo config may define it
@@ -2366,7 +2612,9 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
               ? `Turbo task "${ref.value}" is not defined in turbo.json or any in-scope package.json scripts`
               : ref.runner === "nx"
                 ? `Nx target "${ref.value}" is not defined in the relevant project.json / package.json`
-                : `Script "${ref.value}" is not defined in the relevant package.json`,
+                : ref.runner === "make"
+                  ? `Make target "${ref.value}" is not defined in the relevant Makefile`
+                  : `Script "${ref.value}" is not defined in the relevant package.json`,
             reference: ref.value });
       } else {
         const fullRef = ref.symbol ? `${ref.value}#${ref.symbol}` : ref.value;
@@ -2705,7 +2953,7 @@ export function applyFixes(rootInput: string, result: LintResult): FixOutcome {
 
 const RULE_METADATA: Record<RuleId, { name: string; short: string; help: string }> = {
   "dead-link": { name: "DeadLink", short: "Markdown link target does not exist", help: "Fix the link target or remove the link; relative links are resolved against the rule file and the repo root." },
-  "missing-script": { name: "MissingScript", short: "Referenced package script is not defined", help: "Define the script in the relevant package.json or update the rule file to the renamed script." },
+  "missing-script": { name: "MissingScript", short: "Referenced script, task or make target is not defined", help: "Define it in the relevant package.json, task-runner config or Makefile, or update the rule file to the renamed script/target." },
   "missing-path": { name: "MissingPath", short: "Referenced path exists nowhere in the repo", help: "Update the path, or suppress with <!-- drift-ignore --> / ignorePaths if it is an example or a file users create." },
   "missing-symbol": { name: "MissingSymbol", short: "Referenced symbol is not exported by the referenced file", help: "Update the symbol reference (path#symbol) to the renamed export, restore the export, or suppress with <!-- drift-ignore --> / ignoreReferences. Only JS/TS files support symbol checks; --fix never rewrites symbol references." },
   "unreadable-file": { name: "UnreadableFile", short: "Rule file could not be read", help: "Check file permissions and symlink targets." },
@@ -3236,6 +3484,7 @@ export interface ChangedOnlyOutcome {
 
 const SCRIPT_MANIFESTS = new Set([
   "package.json", "turbo.json", "nx.json", "project.json", "pnpm-workspace.yaml",
+  "GNUmakefile", "makefile", "Makefile",
 ]);
 
 const normRel = (p: string): string =>
