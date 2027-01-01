@@ -218,6 +218,28 @@ test("explicit `run` of a builtin-named script is checked like any script", () =
     [["missing-script", "install"]]);
 });
 
+test("manager value flags consume their value, not read as the script", () => {
+  const root = fixture(); // scripts: build, test
+  // The flag value used to be read as the subcommand: "silent"/"20"/
+  // "node_modules" were false missing-script errors and the real
+  // script went unchecked (or, when the value was not script-shaped,
+  // nothing was extracted at all).
+  writeFileSync(join(root, "AGENTS.md"), [
+    "`pnpm --reporter silent run build`, `npm --loglevel silent run build`,",
+    "`pnpm --use-node-version 20 run build`, `yarn --modules-folder node_modules build`,",
+    "`bun --env-file .env.local run build`, `npm run --loglevel silent build`,",
+    "`pnpm --reporter silent build`, `bun -r ./setup.ts run build`.",
+    // Boolean flags still consume nothing.
+    "`pnpm --ignore-scripts run build`, `npm --silent run build`.",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // A renamed script behind a value flag is drift, in both positions.
+  writeFileSync(join(root, "AGENTS.md"),
+    "`pnpm --reporter silent run deploy`\n`npm --loglevel silent run deploy`");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "deploy"], ["missing-script", "deploy"]]);
+});
+
 test("no package.json anywhere: scripts are not flagged (polyglot repo)", () => {
   const root = mkdtempSync(join(tmpdir(), "drift-"));
   writeFileSync(join(root, "AGENTS.md"), "Run `npm run build`.");
@@ -329,6 +351,21 @@ test("monorepo: --filter / workspace / -w resolve by package name", () => {
   const r = lintRepo(root);
   assert.equal(r.diagnostics.length, 1);
   assert.equal(r.diagnostics[0].reference, "release");
+});
+
+test("monorepo: pnpm -w is workspace-root, --filter-prod selects a package", () => {
+  const root = monorepo(); // root scripts: build, lint; web: dev, build; api: start
+  writeFileSync(join(root, "AGENTS.md"), [
+    "`pnpm -w run build` and `pnpm --workspace-root run lint` are root scripts.",
+    "`pnpm --filter-prod @acme/web dev`, `pnpm --filter-prod=@acme/api start`.",
+    // Drift in each form must flag: -w used to target a package named
+    // "run" (unresolvable, never flagged) and --filter-prod extracted
+    // nothing / fell back to the root, masking a deleted script.
+    "`pnpm -w run deploy` is drift.",
+    "`pnpm --filter-prod @acme/api lint` is drift (lint is root-only).",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => d.reference).sort(),
+    ["deploy", "lint"]);
 });
 
 test("monorepo: fan-out commands check every workspace package", () => {

@@ -242,6 +242,28 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Package-manager flag values are no longer read as the subcommand.
+  Documented value-taking flags now consume their value, before the
+  subcommand and after `run`: `pnpm --reporter silent run build` and
+  `pnpm --use-node-version 20 run build` previously reported false
+  `missing-script` errors for "silent"/"20" while the real script went
+  unchecked, `yarn --modules-folder node_modules build` flagged
+  "node_modules", and `npm --loglevel silent run build` /
+  `bun --env-file .env.local run build` extracted nothing, so a renamed
+  script linted clean. Boolean flags (`--silent`, `--ignore-scripts`)
+  still consume nothing; an unlisted value flag keeps the old
+  skip-without-consuming behaviour rather than guessing. Same loop:
+  pnpm's `-w` is the boolean `--workspace-root`, not npm's
+  `--workspace <name>` — `pnpm -w run build` used to target a package
+  named "run", making the reference unresolvable and silently
+  unchecked; it now resolves in the default (root-including) scope,
+  which can still miss drift when a nested rule file documents
+  `pnpm -w run x` and only the nested package defines `x`.
+  `pnpm --filter-prod <pkg> run x` (both space and `=` forms) now
+  selects that package like `--filter`, instead of extracting nothing
+  or falling back to the root and masking a deleted script. Bun's
+  `-r`/`--preload <module>` is a value flag, not pnpm's recursive
+  flag.
 - Package-manager builtin names are now distinguished by form. The
   explicit form names a script even when it collides with a builtin —
   `bun run build`, `bun run test`, `npm run ci`, `pnpm run install`

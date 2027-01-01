@@ -440,6 +440,41 @@ const BUILTINS: Record<string, Set<string>> = {
 /** npm/bun only run these lifecycle scripts without `run`. */
 const RUNLESS_LIFECYCLE = new Set(["test", "start", "stop", "restart"]);
 const SCRIPT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/; // no `/`: `bun run file.ts` runs a file, not a script
+/**
+ * Manager flags that consume the next token as their value, per manager
+ * (the `--flag=value` form needs no table: it is one token). Without
+ * this, the value is read as the subcommand: `pnpm --reporter silent
+ * run build` flagged a missing script named "silent" while the real
+ * `build` went unchecked, and `npm --loglevel silent run build`
+ * extracted nothing at all. Only documented value-taking flags are
+ * listed — a boolean flag mistakenly listed here would eat the script
+ * name and hide drift, the worse failure. Unknown flags are still
+ * skipped without consuming a value, so an unlisted value flag keeps
+ * the old behaviour rather than guessing.
+ */
+const MANAGER_VALUE_FLAGS: Record<string, Set<string>> = {
+  npm: new Set([
+    "--loglevel", "--registry", "--cache", "--userconfig", "--globalconfig",
+    "--tag", "--otp", "--install-strategy", "--script-shell", "--cafile",
+    "--cert", "--key", "--proxy", "--https-proxy", "--noproxy", "--editor",
+    "--browser", "--logs-max", "--maxsockets", "--fetch-retries",
+    "--include", "--exclude",
+  ]),
+  pnpm: new Set([
+    "--reporter", "--use-node-version", "--store-dir", "--virtual-store-dir",
+    "--modules-dir", "--registry", "--proxy", "--https-proxy", "--cafile",
+    "--cert", "--key", "--network-concurrency", "--child-concurrency",
+    "--workspace-concurrency", "--fetch-retries",
+    "--changed-files-ignore-pattern",
+  ]),
+  yarn: new Set([
+    "--modules-folder", "--cache-folder", "--global-folder", "--link-folder",
+    "--mutex", "--registry", "--proxy", "--https-proxy", "--network-timeout",
+    "--network-concurrency",
+  ]),
+  // bun's `-r`/`--preload` takes a module; it is not pnpm's recursive flag.
+  bun: new Set(["--env-file", "--config", "-c", "--preload", "-r", "--conditions"]),
+};
 
 /** Turbo subcommands that are never tasks. `run`/`watch` take task names; a bare task name is shorthand for `run`. */
 const TURBO_BUILTINS = new Set([
@@ -632,18 +667,29 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   const nextValue = (): string | undefined => args[++j];
   while (j < args.length) {
     const a = args[j];
-    const eq = a.match(/^(--filter|--workspace|-w|-F|--dir|--prefix|--cwd)=(.+)$/);
+    const eq = a.match(/^(--filter|--filter-prod|--workspace|-w|-F|--dir|--prefix|--cwd)=(.+)$/);
     if (eq) {
       // `--filter=@acme/web` targets exactly that package, same as the
       // space-separated form; treating it as untargeted would let the
       // root/workspace fallback mask a deleted script.
-      if (["--filter", "--workspace", "-w", "-F"].includes(eq[1]))
+      if (["--filter", "--filter-prod", "--workspace", "-w", "-F"].includes(eq[1]))
         scope = { type: "package", target: eq[2] };
       else scope = { type: "dir", dir: eq[2] };
-    } else if (a === "--filter" || a === "-F" || a === "-w" || a === "--workspace") {
+    } else if (a === "--filter" || a === "--filter-prod" || a === "-F" || a === "--workspace" ||
+               (a === "-w" && mgr !== "pnpm")) {
+      // `-w` is npm's `--workspace <name>`, but pnpm's `-w` is the
+      // boolean `--workspace-root`: `pnpm -w run build` runs the root
+      // script, it does not target a package named "run" (which made
+      // the reference unresolvable and silently unchecked). The root
+      // script is in the default scope, so pnpm's `-w` needs no scope
+      // of its own — at the cost of a possible miss when a nested rule
+      // file documents `pnpm -w run x` and only the nested package
+      // defines `x`.
       const t = nextValue(); if (t) scope = { type: "package", target: t };
     } else if (a === "--dir" || a === "-C" || a === "--prefix" || a === "--cwd") {
       const t = nextValue(); if (t) scope = { type: "dir", dir: t };
+    } else if (MANAGER_VALUE_FLAGS[mgr].has(a)) {
+      j++; // consume the flag's value so it is not read as the subcommand
     } else if (a === "-r" || a === "--recursive" || a === "--workspaces") {
       scope = { type: "fanout" };
     } else if (a.startsWith("-")) {
@@ -665,26 +711,29 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
     // Selector flags may follow `run`, before the script name:
     // `pnpm run -F docs test:local:unwatch` (supabase/supabase) targets
     // the `docs` package — reading `docs` as the script name was a false
-    // missing-script error. Unknown leading flags (`--if-present`,
-    // `--silent`) are skipped without consuming a value; flags after the
-    // script name belong to the script and are not touched.
+    // missing-script error. Known value flags consume their value
+    // (`npm run --loglevel silent build`); unknown leading flags
+    // (`--if-present`, `--silent`) are skipped without consuming one;
+    // flags after the script name belong to the script, untouched.
     let k = j + 1;
     while (k < args.length) {
       const a = args[k];
-      const eq = a.match(/^(--filter|--workspace|-w|-F|--dir|--prefix|--cwd)=(.+)$/);
+      const eq = a.match(/^(--filter|--filter-prod|--workspace|-w|-F|--dir|--prefix|--cwd)=(.+)$/);
       if (eq) {
-        if (["--filter", "--workspace", "-w", "-F"].includes(eq[1]))
+        if (["--filter", "--filter-prod", "--workspace", "-w", "-F"].includes(eq[1]))
           scope = { type: "package", target: eq[2] };
         else scope = { type: "dir", dir: eq[2] };
         k++;
         continue;
       }
-      if (a === "--filter" || a === "-F" || a === "-w" || a === "--workspace") {
+      if (a === "--filter" || a === "--filter-prod" || a === "-F" || a === "--workspace" ||
+          (a === "-w" && mgr !== "pnpm")) {
         const t = args[k + 1];
         if (t) scope = { type: "package", target: t };
         k += 2;
         continue;
       }
+      if (MANAGER_VALUE_FLAGS[mgr].has(a)) { k += 2; continue; }
       if (a === "--dir" || a === "-C" || a === "--prefix" || a === "--cwd") {
         const t = args[k + 1];
         if (t) scope = { type: "dir", dir: t };
