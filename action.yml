@@ -14,7 +14,7 @@ inputs:
     required: false
     default: "error"
   format:
-    description: "Output format: text, json, sarif or junit"
+    description: "Output format: text, json, sarif, junit or github (GitHub Actions annotations on the PR diff)"
     required: false
     default: "text"
   since:
@@ -43,5 +43,6 @@ runs:
           json)  node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --json ;;
           sarif) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --sarif ;;
           junit) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --junit ;;
-          *) echo "::error::format must be text, json, sarif or junit"; exit 2 ;;
+          github) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --github ;;
+          *) echo "::error::format must be text, json, sarif, junit or github"; exit 2 ;;
         esac

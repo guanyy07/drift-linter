@@ -1,7 +1,7 @@
 {
   "name": "drift-linter",
   "version": "1.1.0",
-  "description": "Stop your AGENTS.md from lying to your coding agents: lint AGENTS.md / CLAUDE.md / GEMINI.md / Cursor rules against the real repo — dead paths, missing scripts, oversized instruction chains, nested conflicts. SARIF and JUnit XML output, zero config, zero dependencies.",
+  "description": "Stop your AGENTS.md from lying to your coding agents: lint AGENTS.md / CLAUDE.md / GEMINI.md / Cursor rules against the real repo — dead paths, missing scripts, oversized instruction chains, nested conflicts. SARIF, JUnit XML and GitHub annotation output, zero config, zero dependencies.",
   "type": "module",
   "bin": {
     "drift-linter": "dist/src/cli.js"

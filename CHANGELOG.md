@@ -8,6 +8,28 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- GitHub Actions annotation output (`--github`, printed to stdout
+  like `--json` / `--sarif` / `--junit`, mutually exclusive with all
+  three): one workflow-command annotation per diagnostic
+  (`::error` / `::warning` with `file=`, `line=` and a
+  `title=<rule>: <reference>`), so drift shows inline on the PR diff
+  without a SARIF upload to code scanning or the permissions it
+  needs. The annotation level is the diagnostic's own severity, never
+  `--fail-on` — the exit code alone decides whether the job goes
+  red, as with the other formats; a clean run emits a single
+  `::notice` confirming no drift. Untrusted diagnostic text is
+  escaped per the workflow-commands spec (`%` / CR / LF in the
+  message, plus `:` / `,` in property values), so a crafted path or
+  message cannot inject a newline to forge a second workflow command
+  or truncate the property list. GitHub displays at most 10 error
+  and 10 warning annotations per step and silently drops the rest,
+  so output caps at 10 per severity and folds the remainder into one
+  trailing `::notice` summary pointing at `--json` / `--sarif` for
+  the full list — nothing is silently lost. Composes with baseline /
+  changed-only / `--since`; refused with `--fix` /
+  `--update-baseline`. The composite Action's `format` input gains
+  `github`. Library: `formatGithubAnnotations(result,
+  { maxPerSeverity })`, plus `GITHUB_ANNOTATION_LIMIT_PER_SEVERITY`.
 - JUnit XML output (`--junit`, printed to stdout like `--json` /
   `--sarif`, mutually exclusive with both): one `<testcase>` per
   diagnostic for GitLab / Jenkins / Azure DevOps test reports, which

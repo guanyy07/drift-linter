@@ -2862,6 +2862,117 @@ export function formatJunit(result: LintResult, options: JunitOptions = {}): str
   ].join("\n");
 }
 
+/**
+ * Annotations GitHub displays per step, per severity. GitHub documents
+ * a limit of 10 warning annotations and 10 error annotations per step
+ * for Actions; anything beyond that is not shown in the UI. Emitting
+ * more would silently lose diagnostics, so `formatGithubAnnotations`
+ * caps each severity at this many and summarises the rest instead.
+ * (The budget is per step, so other tools annotating in the same step
+ * share it — run drift-linter in its own step to get the full budget.)
+ */
+export const GITHUB_ANNOTATION_LIMIT_PER_SEVERITY = 10;
+
+export interface GithubAnnotationsOptions {
+  /**
+   * Maximum annotations emitted per severity (`error` / `warning`)
+   * before the remainder is folded into one summary `::notice`.
+   * Default: {@link GITHUB_ANNOTATION_LIMIT_PER_SEVERITY} (10), the
+   * per-step display limit GitHub documents. Must be a non-negative
+   * integer; 0 folds every diagnostic into the summary.
+   */
+  maxPerSeverity?: number;
+}
+
+/**
+ * Escape a workflow-command message body, per GitHub's workflow
+ * commands spec: `%` first (so the escapes themselves are not
+ * re-escaped), then CR and LF. Without this, diagnostic text — which
+ * quotes untrusted rule-file content — could inject a newline and
+ * forge a second workflow command (e.g. a fake `::error` or
+ * `::set-output`) into the runner log.
+ */
+const githubEscapeData = (value: string): string =>
+  value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+/**
+ * Escape a workflow-command property value (`file=`, `title=`, …):
+ * the message-body escapes plus `:` and `,`, which delimit properties
+ * and would otherwise let a crafted path/title truncate the property
+ * list or smuggle in extra properties.
+ */
+const githubEscapeProperty = (value: string): string =>
+  githubEscapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
+/** Cap the title by code point (never splitting a surrogate pair). */
+function githubTitle(rule: string, reference: string): string {
+  const title = reference ? `${rule}: ${reference}` : rule;
+  const chars = Array.from(title);
+  return chars.length <= 200 ? title : `${chars.slice(0, 200).join("")}…`;
+}
+
+/**
+ * GitHub Actions workflow-command annotations (`::error` / `::warning`),
+ * one per diagnostic, so drift shows up inline on the PR diff without
+ * a SARIF upload to code scanning. The annotation level reflects the
+ * diagnostic's own severity, never `--fail-on`: the CLI exit code
+ * alone decides whether the job goes red, exactly as with the other
+ * formats. `file`/`line` properties are emitted only when the
+ * diagnostic actually carries them (a line without a file would
+ * annotate whatever default file GitHub picks, so it is dropped with
+ * the file). All untrusted text (path, reference, message) is escaped
+ * per the workflow-commands spec, so no diagnostic can forge another
+ * command or break out of its property list.
+ *
+ * GitHub displays at most 10 error and 10 warning annotations per
+ * step; beyond `maxPerSeverity` per severity, the remaining
+ * diagnostics are counted in a single trailing `::notice` summary
+ * (pointing at `--json` / `--sarif` for the full list) instead of
+ * being silently dropped by the runner. A clean run emits one
+ * `::notice` confirming no drift, mirroring the JUnit clean testcase.
+ */
+export function formatGithubAnnotations(
+  result: LintResult, options: GithubAnnotationsOptions = {},
+): string {
+  const limit = options.maxPerSeverity ?? GITHUB_ANNOTATION_LIMIT_PER_SEVERITY;
+  if (!Number.isInteger(limit) || limit < 0)
+    throw new RangeError(`maxPerSeverity must be a non-negative integer, got ${limit}`);
+  if (!result.diagnostics.length)
+    return `::notice title=drift-linter::${githubEscapeData(
+      `drift-linter: OK (${result.filesChecked} rule file(s) checked, no drift)`)}`;
+  const shown: Record<Severity, number> = { error: 0, warn: 0 };
+  const hidden: Record<Severity, number> = { error: 0, warn: 0 };
+  const lines: string[] = [];
+  for (const d of result.diagnostics) {
+    if (shown[d.severity] >= limit) { hidden[d.severity]++; continue; }
+    shown[d.severity]++;
+    const command = d.severity === "error" ? "error" : "warning";
+    const props: string[] = [];
+    // Runtime-defensive: a hand-built LintResult may lack file/line
+    // even though the type requires them — omit, never fabricate.
+    const file = typeof d.file === "string" && d.file !== "" ? d.file : undefined;
+    if (file !== undefined) {
+      props.push(`file=${githubEscapeProperty(file)}`);
+      if (Number.isInteger(d.line) && d.line >= 1) props.push(`line=${d.line}`);
+    }
+    props.push(`title=${githubEscapeProperty(githubTitle(d.rule, d.reference ?? ""))}`);
+    lines.push(`::${command} ${props.join(",")}::${githubEscapeData(d.message)}`);
+  }
+  const hiddenTotal = hidden.error + hidden.warn;
+  if (hiddenTotal > 0) {
+    const parts = [
+      ...(hidden.error ? [`${hidden.error} error`] : []),
+      ...(hidden.warn ? [`${hidden.warn} warning`] : []),
+    ];
+    lines.push(`::notice title=drift-linter::${githubEscapeData(
+      `drift-linter: ${parts.join(" and ")} annotation(s) not shown — ` +
+      `showing the first ${limit} per severity (GitHub displays at most ` +
+      `${GITHUB_ANNOTATION_LIMIT_PER_SEVERITY} error and ` +
+      `${GITHUB_ANNOTATION_LIMIT_PER_SEVERITY} warning annotations per step); ` +
+      `run with --json or --sarif for the full list ` +
+      `(${result.diagnostics.length} problem(s) total)`)}`);
+  }
+  return lines.join("\n");
+}
+
 // ---------------------------------------------------------------- compile
 
 export const COMPILE_TARGETS = [

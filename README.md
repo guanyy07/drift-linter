@@ -34,7 +34,8 @@ format so the copies cannot drift from each other either.
 
 > **Release status:** npm latest is **1.0.0**. This README describes the
 > unreleased **1.1.0** on `main` — symbol checks, the structural/budget
-> rules, SARIF, JUnit XML, baseline / changed-only mode, `--fix`, and turbo/nx /
+> rules, SARIF, JUnit XML, GitHub annotations, baseline / changed-only mode,
+> `--fix`, and turbo/nx /
 > pnpm-workspace awareness are not in the npm 1.0.0 package yet (the
 > publish is pending npm Trusted Publishing setup; see
 > [CHANGELOG.md](./CHANGELOG.md)). Until it lands, run those from a
@@ -51,6 +52,7 @@ npx drift-linter . --fail-on warn   # strict: warnings fail too
 npx drift-linter . --json           # machine-readable diagnostics
 npx drift-linter . --sarif > drift.sarif  # GitHub code scanning
 npx drift-linter . --junit > drift-junit.xml  # GitLab/Jenkins/Azure test reports
+npx drift-linter . --github         # GitHub Actions annotations on the PR diff
 ```
 
 Real output, from the intentionally drifted repo in [`examples/`](./examples).
@@ -412,7 +414,59 @@ Or the bundled composite GitHub Action:
 
 The action builds itself from source at the pinned ref, so it does not
 depend on an npm publish. Its `format` input accepts `text` (default),
-`json`, `sarif` and `junit`.
+`json`, `sarif`, `junit` and `github`.
+
+### GitHub Actions annotations (`--github`)
+
+SARIF needs a code-scanning upload (and the permissions that go with
+it); `--github` prints [workflow-command
+annotations](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands)
+to stdout instead, so drift lands inline on the PR diff with no upload
+and no extra permissions:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: guanyy07/drift-linter@main
+  with:
+    format: github
+    since: ${{ github.event.pull_request.base.sha }}  # optional: PR mode
+```
+
+(or plainly `npx drift-linter . --github` in a `run:` step.) One
+annotation per diagnostic, at the diagnostic's own severity:
+
+```console
+::error file=AGENTS.md,line=4,title=missing-script%3A bootstrap::Script "bootstrap" is not defined in the relevant package.json
+::warning file=AGENTS.md,line=14,title=missing-path%3A scripts/setup-db.sh::Referenced path "scripts/setup-db.sh" does not exist
+```
+
+The annotation level reflects the diagnostic's severity, never
+`--fail-on`: a warning stays `::warning` even under `--fail-on warn`,
+and the exit code alone decides whether the job goes red — exactly as
+with the other formats. A clean run prints a single
+`::notice title=drift-linter::drift-linter: OK (…)` so a green step is
+visibly green. Diagnostic text quotes untrusted rule-file content, so
+everything is escaped per the workflow-commands spec (`%`, CR and LF
+in the message; additionally `:` and `,` in property values): a
+crafted path or message cannot inject a newline to forge a second
+workflow command, nor truncate the property list.
+
+GitHub displays at most **10 error and 10 warning annotations per
+step** (the limit GitHub documents for Actions annotations) and
+silently drops the rest, so `--github` caps itself at 10 per severity
+and folds any remainder into one trailing summary, e.g.
+`::notice title=drift-linter::drift-linter: 3 error annotation(s) not
+shown — …; run with --json or --sarif for the full list`. Nothing is
+silently lost, but the cap is a display limit, not a report: for a
+repo with more than a handful of problems, `--json` / `--sarif` (or
+baseline mode to ratchet the known ones away) is the full picture.
+The per-step budget is shared with any other tool annotating in the
+same step, so give drift-linter its own step to get all 10 + 10. It
+composes with the baseline and changed-only / `--since` modes (only
+reported diagnostics are annotated) and is mutually exclusive with
+`--json` / `--sarif` / `--junit`; `--fix` / `--update-baseline` refuse
+it like the other machine formats. Library:
+`formatGithubAnnotations(result, { maxPerSeverity })`.
 
 ### JUnit XML for GitLab / Jenkins / Azure DevOps
 
@@ -427,7 +481,7 @@ are `<skipped/>` with the full diagnostic in `system-out`, so a CI
 judging by the XML agrees with the exit code instead of turning red
 on warnings the CLI tolerated. It composes with the baseline and
 changed-only modes (only reported diagnostics appear) and is mutually
-exclusive with `--json` / `--sarif`. Library: `formatJunit(result,
+exclusive with `--json` / `--sarif` / `--github`. Library: `formatJunit(result,
 { failOn })`.
 
 GitLab (`.gitlab-ci.yml`):
@@ -621,6 +675,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 - [x] Symbol-level checks (does `src/index.ts` still export `foo`?)
 - [x] SARIF output for GitHub code scanning (`--sarif`)
 - [x] JUnit XML output for GitLab/Jenkins/Azure DevOps test reports (`--junit`)
+- [x] GitHub Actions workflow-command annotations for inline PR-diff comments (`--github`)
 
 ## Contributing
 
