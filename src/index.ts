@@ -239,12 +239,12 @@ export function findRuleFiles(rootInput: string, config: DriftConfig = {}): stri
 
 // ---------------------------------------------------------------- extraction
 
-/** Blank out YAML frontmatter (Cursor/Copilot globs are not real paths), keeping line numbers. */
 /** Strip a UTF-8 BOM and normalise CRLF/CR to LF (Windows-authored rules). */
 export function normalizeContent(content: string): string {
   return content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 }
 
+/** Blank out YAML frontmatter (Cursor/Copilot globs are not real paths), keeping line numbers. */
 export function stripFrontmatter(content: string): string {
   content = normalizeContent(content);
   if (!content.startsWith("---")) return content;
@@ -601,8 +601,7 @@ function extractScripts(
 function linkDestinations(text: string): string[] {
   const out: string[] = [];
   const re = /(?<!!)\[[^\]]*\]\(\s*/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
+  while (re.exec(text) !== null) {
     let i = re.lastIndex;
     if (text[i] === "<") {
       const end = text.indexOf(">", i);

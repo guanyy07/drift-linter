@@ -32,6 +32,15 @@ format so the copies cannot drift from each other either.
 
 ## Quick start
 
+> **Release status:** npm latest is **1.0.0**. This README describes the
+> unreleased **1.1.0** on `main` — symbol checks, the structural/budget
+> rules, SARIF, baseline / changed-only mode, `--fix`, and turbo/nx /
+> pnpm-workspace awareness are not in the npm 1.0.0 package yet (the
+> publish is pending npm Trusted Publishing setup; see
+> [CHANGELOG.md](./CHANGELOG.md)). Until it lands, run those from a
+> clone (`npm ci && npm run build`), and pin the GitHub Action to
+> `main` rather than `v1.0.0` if you need its `format` / `since` inputs.
+
 On npm (Node >= 20). **Zero
 config**: no config file, no flags, sensible defaults (errors fail CI,
 warnings don't — see [defaults](#zero-config-defaults)):
@@ -73,9 +82,13 @@ until you opt in):
 
 ```console
 $ node dist/src/cli.js examples/structural-repo
+AGENTS.md:1  warn  token-budget  Rule file is ~27 estimated tokens (budget 20): …
 pkg/AGENTS.md:1  warn  oversized-instructions  AGENTS.md chain (AGENTS.md + pkg/AGENTS.md) is 185 bytes, over the 150-byte instruction budget (Codex default project_doc_max_bytes is 32768): …
 pkg/AGENTS.md:3  warn  conflicting-directive  Package manager conflict: this file says use npm, but AGENTS.md:3 says use pnpm. …
 pkg/AGENTS.md:3  warn  conflicting-directive  Directive conflict: this file requires `npm test`, but AGENTS.md:3 forbids it. …
+
+4 problem(s) in 2 rule file(s)
+[exit 0]
 ```
 
 ## What it checks
@@ -89,7 +102,8 @@ pkg/AGENTS.md:3  warn  conflicting-directive  Directive conflict: this file requ
 | `token-budget` | `warn` | A rule file exceeds ~4,000 estimated tokens (CJK ≈ 1 token/char, else ~4 chars/token — an estimate, not a tokenizer). It is paid on every agent turn. `maxRuleFileTokens` configures it; `0` disables. |
 | `shadowed-rule-file` | `warn` | `AGENTS.md` sits next to `AGENTS.override.md` in the same directory: Codex reads the override only, so the plain file never reaches the agent. |
 | `conflicting-directive` | `warn` | A nested rule file contradicts its nearest ancestor on an objective slot: package manager ("use pnpm" vs "use npm" / "never use npm") or polarity around an exact backticked token ("never run `npm test`" vs "always run `npm test`"). No semantic judgement — if it cannot be pointed at two lines, it is not reported. Intentional overrides suppress with `drift-ignore`. |
-| `duplicate-instructions` | `warn` | A nested file copies ≥5 long lines verbatim from its ancestors: inheritance already delivers them, so the copies only burn the shared byte/token budget twice. |
+| `duplicate-instructions` | `warn` | A nested file copies ≥5 long lines (≥400 bytes in total) verbatim from its ancestors: inheritance already delivers them, so the copies only burn the shared byte/token budget twice. |
+| `unreadable-file` | `error` | A discovered rule file could not be read; reported as a diagnostic instead of aborting the run. |
 | `missing-path` | `warn` | A path in a code span or `@import` exists **nowhere in the repo**. Rule files reference paths relative to the directory under discussion (`vs/workbench/browser/`, a bare `interface.ts` under a `src/` heading), so a reference that exists somewhere — including extensionless-import and compiled-name (`.js` → `.ts`) variants — is not drift. Warning by default so adopting on a legacy repo does not turn CI red on day one. |
 
 **Known misses, by design** (false positives get linters deleted from CI;
@@ -110,11 +124,13 @@ matched case-sensitively, so `.github/PULL_REQUEST_TEMPLATE.md` vs an actual
 `pull_request_template.md` is reported — on Linux CI that *is* drift.
 
 Rule files discovered anywhere in the tree (outside `node_modules`, `dist`,
-etc.): `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`,
-`CONVENTIONS.md`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`,
+etc.): `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`,
+`GEMINI.md`, `CONVENTIONS.md`, `.cursor/rules/*.mdc` and `*.md`,
+`.github/copilot-instructions.md`,
 `.github/instructions/*.instructions.md`, `.windsurf/rules/*.md`,
 `.continue/rules/*.md`, `.claude/rules/*.md`, `.cursorrules`,
-`.windsurfrules`, `.clinerules` — plus anything you add via config.
+`.windsurfrules`, `.clinerules` and `.clinerules/*.md` — plus anything
+you add via config.
 
 **Monorepos:** a script reference resolves against the nearest
 `package.json` above the rule file *and* the repo root; if neither defines

@@ -113,8 +113,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `scripts/scan-agents.mjs`: reproducible skeleton scan of popular
   repositories' rule files via the GitHub API (see
   `docs/agents-md-scan.md` for the first run's report).
+- `npm run demo`: reproduces the README/example output and a compile
+  round-trip from `examples/` (run in CI). README comparison table now
+  covers link checkers, rule-sync tools and hand-written CI scripts,
+  including where they are stronger (external links/anchors).
+- `npm run bench`: synthetic 1k/10k-file lint benchmark. `package.json`
+  reads are cached within a lint run instead of re-parsed per reference.
 
 ### Fixed
+
+- Documentation truthfulness audit: README now states up front that npm
+  latest is 1.0.0 and the 1.1.0 features it describes are unreleased;
+  the rule table gains the missing `unreadable-file` row and the exact
+  `duplicate-instructions` threshold (≥5 lines and ≥400 bytes); the
+  rule-file discovery lists in README and `--help` now match the code
+  (`AGENTS.override.md`, `CLAUDE.local.md`, `.cursor/rules/*.md`,
+  `.clinerules/*.md`, legacy dotfiles); SECURITY.md no longer claims
+  `--compile` is the only writing mode (`--fix` and
+  `--update-baseline` write too, and the CLI runs local read-only
+  `git`); CONTRIBUTING/examples test-file and repo-count claims fixed.
 
 - HTML comments are retired text: commented-out links, paths, scripts and
   directives (inline or multi-line, fences inside the comment included) are
@@ -169,15 +186,6 @@ adheres to [Semantic Versioning](https://semver.org/).
   aborting the whole run. `AGENTS.override.md` (Codex) is discovered.
 - Double-backtick code spans (`` `src/x.ts` ``) are checked like
   single-backtick ones.
-
-### Added
-
-- `npm run demo`: reproduces the README/example output and a compile
-  round-trip from `examples/` (run in CI). README comparison table now
-  covers link checkers, rule-sync tools and hand-written CI scripts,
-  including where they are stronger (external links/anchors).
-- `npm run bench`: synthetic 1k/10k-file lint benchmark. `package.json`
-  reads are cached within a lint run instead of re-parsed per reference.
 
 ## [1.0.0] - 2026-12-31
 

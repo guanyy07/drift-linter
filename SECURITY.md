@@ -6,9 +6,13 @@ Drift Linter makes **zero network calls** and collects **zero
 telemetry**. It has zero runtime dependencies (Node standard library
 only). Linting reads rule files, `package.json` files and the repo tree
 from disk and prints diagnostics; `--json` / `--sarif` print to stdout.
-The only mode that writes files is `--compile`, only to the `--out`
-directory you name, and it refuses to overwrite differing files without
-`--force`.
+Modes that write files, each only where you point them: `--compile`
+(to the `--out` directory; refuses to overwrite differing files without
+`--force`), `--fix` (rewrites git-confirmed renamed references in rule
+files, on the diagnostic's line only), and `--update-baseline` (the
+baseline file). For `--changed-only` / `--since` and rename suggestions
+the CLI runs your local `git` (read-only `diff` / `log` / `ls-files`);
+the library itself never shells out.
 
 Consequences worth stating plainly:
 

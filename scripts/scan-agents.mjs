@@ -15,7 +15,7 @@ import { promisify } from "node:util";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { estimateTokens, extractReferences, lintRepo } from "../dist/src/index.js";
+import { RULE_BASENAMES, estimateTokens, extractReferences, lintRepo } from "../dist/src/index.js";
 
 const args = process.argv.slice(2);
 const opt = (name, fallback) => {
@@ -25,10 +25,6 @@ const opt = (name, fallback) => {
 const LIMIT = Number(opt("--limit", "100"));
 const OUT = opt("--out", null);
 const MAX_TREE = 150_000;
-const RULE_BASENAMES = new Set([
-  "AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md",
-  "GEMINI.md", "CONVENTIONS.md", ".cursorrules", ".windsurfrules", ".clinerules",
-]);
 
 const execFileAsync = promisify(execFile);
 async function gh(path, raw = false) {

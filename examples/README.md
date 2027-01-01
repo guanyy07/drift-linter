@@ -1,11 +1,12 @@
 # Examples
 
-Two copies of the same small repo. `drifted-repo/` has agent rules that no
-longer match reality; `fixed-repo/` is the same repo after fixing the drift.
-(The drifted copy is excluded from this project's own lint via
-`.drift-linter.json` — it is supposed to fail.)
+Three small repos. `drifted-repo/` has agent rules that no longer match
+reality; `fixed-repo/` is the same repo after fixing the drift;
+`structural-repo/` shows nested conflicts and instruction budgets.
+(The examples are excluded from this project's own lint via
+`.drift-linter.json` — the drifted copy is supposed to fail.)
 
-From a clone, `npm run demo` runs both repos below plus a compile
+From a clone, `npm run demo` runs all three repos below plus a compile
 round-trip and checks the exit codes (CI runs it too).
 
 ## The drift
