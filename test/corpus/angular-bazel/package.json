@@ -1,0 +1,6 @@
+{
+  "name": "angular",
+  "devDependencies": {
+    "@bazel/bazelisk": "^1.7.5"
+  }
+}

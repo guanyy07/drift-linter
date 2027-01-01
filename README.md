@@ -112,8 +112,12 @@ these trade a little recall for a lot of precision): a short path that
 exists in the wrong package (`src/index.ts` in a sibling) passes
 `missing-path`; a common script name (`build`, `test`) defined in some
 workspace package passes an untargeted reference from the root rules;
-fixture/snapshot paths do *not* satisfy references that don't point into
-fixtures, so deleted real files are not masked by test data; Markdown
+fixture/snapshot and generated-output paths do *not* satisfy
+multi-segment references that don't point into them, so deleted real
+files are not masked by test data or a stale build (a *bare* reference —
+`width.toml`, `pass/` — is shorthand for the file under discussion,
+often a fixture case, and is satisfied by fixture/generated copies);
+Markdown
 *fragments/anchors* are stripped, not validated (`docs/guide.md#setup`
 checks the file, not the heading — anchor checking is link-checker
 territory; on JS/TS files `#name` is a symbol reference instead, see
@@ -141,9 +145,11 @@ these from within a package directory: `pnpm build:watch`"). A package's
 own rules are never masked by a sibling package. The run-less form
 (`pnpm tsx ...`) may also invoke a dependency binary, so dependency names
 (plus known aliases like `typescript` → `tsc`) resolve it; explicit
-`pnpm run tsx` must be a real script. Targeted commands
+`pnpm run tsx` must be a real script, while `pnpm t` / `npm tst` are
+the documented aliases for the `test` script. Targeted commands
 resolve against exactly the package they target — `cd packages/api && npm run start`,
-`pnpm --filter @acme/web dev`, `yarn workspace @acme/api start`,
+`pnpm --filter @acme/web dev`, `pnpm run -F docs test:local` (selector
+flags after `run` count too), `yarn workspace @acme/api start`,
 `npm -w @acme/web run build` — with no root fallback that would mask a
 deleted script. Fan-out commands (`pnpm -r run build`,
 `npm run test --workspaces`) check every workspace package. Selectors that
@@ -166,7 +172,13 @@ tokens (`actions/checkout`, and this repo's own slug from `package.json`
 repository / git origin), strikethrough text, removed lines in `diff`
 fences, HTML comments (commented-out references and directives are retired
 text), Markdown link/anchor syntax quoted in a code span
-(`` `[guide](docs/x.md)` `` is an example, not a link), and package-manager
+(`` `[guide](docs/x.md)` `` is an example, not a link), anti-examples
+immediately governed by a negation ("`test/` (NOT `spec/` …)"),
+`owner/repo` slugs named as repos ("`supabase/troubleshooting` repo"),
+branch-name prefixes ("Branch names must start with `claude/`"),
+`compile_commands.json`, `generated.*` files, cargo `target/` dirs
+anywhere in the path, `foo` placeholder example names
+(`no_foo_bar.rs`), and package-manager
 builtins (`npm ci`, `pnpm dlx`, ...). Prose like
 "yarn is great" is not a script reference. Symlinked rule files
 (`CLAUDE.md -> AGENTS.md`) are checked once.
@@ -477,6 +489,19 @@ drifts. Runtime on the largest tree (next.js, ~38k files) is ~3s.
 | sveltejs/svelte | 1 | 4 → 0 |
 | anthropics/claude-code | 1 | 1 → 0 |
 | astral-sh/uv | 1 | 1 → 0 |
+
+**Second corpus round (2027-01-01):** 12 repositories *not* in the
+tuning set — biome, oxc, prisma, supabase, ruff, deno, bun, TypeScript,
+angular, rails, home-assistant, duckdb — 71 rule files, every diagnostic
+manually adjudicated. Before fixes: 116 diagnostics, 5 errors (all five
+false positives: `pnpm run -F docs …` read as a script named `docs`,
+`pnpm t` read as a script named `t`, `pnpm bazel` missing its
+dependency-binary alias). After: **76 diagnostics, 0 errors**, no new
+diagnostics; the remainder is 14 budget warnings and 62 `missing-path`
+warnings (other repos' paths cited as porting sources, generated /
+not-checked-in files, and a few plausible true drifts like bun's
+`src/shell/` → `src/runtime/shell`). Method, per-repo table,
+adjudication and regression excerpts: [`test/corpus/`](./test/corpus/README.md).
 
 ## How it differs from other rule tools
 

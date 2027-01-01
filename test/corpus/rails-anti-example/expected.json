@@ -1,0 +1,6 @@
+[
+  {
+    "rule": "missing-path",
+    "reference": "tools/release.rb"
+  }
+]

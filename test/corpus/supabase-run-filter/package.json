@@ -1,0 +1,6 @@
+{
+  "name": "supabase",
+  "devDependencies": {
+    "supabase": "^3.6.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "docs",
+  "scripts": {
+    "test": "true",
+    "test:local": "true",
+    "test:local:unwatch": "true"
+  }
+}

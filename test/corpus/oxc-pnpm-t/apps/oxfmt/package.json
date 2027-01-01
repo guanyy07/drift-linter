@@ -1,0 +1,9 @@
+{
+  "name": "oxfmt-app",
+  "scripts": {
+    "build-dev": "true",
+    "test": "vitest run",
+    "download-externals": "true",
+    "conformance": "true"
+  }
+}

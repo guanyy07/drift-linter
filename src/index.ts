@@ -302,10 +302,14 @@ export function normalizePathRef(
   if (segsAll.some((s) => GENERATED_ANYWHERE.has(s) || s.endsWith("-dist"))) return null; // packages/next/dist/, wrangler-dist/cli.js
   if (v.includes("/") && first.startsWith(".") && first.length > 1 && !COMMITTED_DOT_DIRS.has(first))
     return null;                                             // tool-generated hidden dir: .build/, .search-index/
+  if (segsAll.some((s) => s === "target" || s.endsWith("-target")))
+    return null;                                             // cargo build dir anywhere (`tools/mordant/target`, `rust-target/plan.json`, oven-sh/bun)
   const base = basename(v);
   if (/^\.env(\..+)?$/.test(base)) return null;              // secrets file, legitimately absent
   if (/(^|\.)local\./.test(base)) return null;               // machine-local copy target (config/local.json style)
-  if (/\.generated\./.test(base)) return null;               // generated artifact (ThirdPartyNotices.generated.txt)
+  if (/\.generated\./.test(base) || /^generated\./i.test(base)) return null; // generated artifact (`generated.d.ts`, `src/runtime/bake/generated.ts`)
+  if (base === "compile_commands.json") return null;         // CMake/clangd compilation database, generated, never committed
+  if (base.split(/[-_.]/).includes("foo")) return null;      // placeholder example name (`bun_no_foo.rs`, `no_foo_bar.rs`)
   if (/^\.[a-z0-9]+(\.[a-z0-9]+)*$/i.test(base) && PATH_EXT.test(base)) return null; // extension-only token: .spec.ts, .mjs
   if (NAMING_PLACEHOLDER.test(base)) return null;            // naming-convention example, not a file
   if (!v.includes("/")) return PATH_EXT.test(v) ? v : null;  // bare filename needs a known extension
@@ -540,13 +544,51 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   }
   const sub = args[j];
   if (!sub) return [];
-  const rest = args.slice(j + 1).filter((a) => !a.startsWith("-"));
   const fanoutTail = args.slice(j + 1).includes("--workspaces");
   const mk = (name: string | undefined, runless = false): Reference | null =>
     name && SCRIPT_NAME.test(name) && !PATH_EXT.test(name) && !BUILTINS[mgr].has(name)
       ? { kind: "script", value: name, line, scope: fanoutTail ? { type: "fanout" } : scope, runless }
       : null;
-  if (sub === "run" || sub === "run-script") return [mk(rest[0])].filter((r): r is Reference => r !== null);
+  if (sub === "run" || sub === "run-script") {
+    // Selector flags may follow `run`, before the script name:
+    // `pnpm run -F docs test:local:unwatch` (supabase/supabase) targets
+    // the `docs` package — reading `docs` as the script name was a false
+    // missing-script error. Unknown leading flags (`--if-present`,
+    // `--silent`) are skipped without consuming a value; flags after the
+    // script name belong to the script and are not touched.
+    let k = j + 1;
+    while (k < args.length) {
+      const a = args[k];
+      const eq = a.match(/^(--filter|--workspace|-w|-F|--dir|--prefix|--cwd)=(.+)$/);
+      if (eq) {
+        if (["--filter", "--workspace", "-w", "-F"].includes(eq[1]))
+          scope = { type: "package", target: eq[2] };
+        else scope = { type: "dir", dir: eq[2] };
+        k++;
+        continue;
+      }
+      if (a === "--filter" || a === "-F" || a === "-w" || a === "--workspace") {
+        const t = args[k + 1];
+        if (t) scope = { type: "package", target: t };
+        k += 2;
+        continue;
+      }
+      if (a === "--dir" || a === "-C" || a === "--prefix" || a === "--cwd") {
+        const t = args[k + 1];
+        if (t) scope = { type: "dir", dir: t };
+        k += 2;
+        continue;
+      }
+      if (a === "-r" || a === "--recursive" || a === "--workspaces") {
+        scope = { type: "fanout" };
+        k++;
+        continue;
+      }
+      if (a.startsWith("-")) { k++; continue; }
+      break;
+    }
+    return [mk(args[k])].filter((r): r is Reference => r !== null);
+  }
   if (mgr === "yarn" && sub === "workspace") {
     const [target, maybeRun, script] = [args[j + 1], args[j + 2], args[j + 3]];
     if (!target) return [];
@@ -565,8 +607,14 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   }
   if (!allowRunless) return []; // prose: "yarn is great" is not a script reference
   if (BUILTINS[mgr].has(sub)) return [];
-  if ((mgr === "npm" || mgr === "bun") && !RUNLESS_LIFECYCLE.has(sub)) return [];
-  return [mk(sub, true)].filter((r): r is Reference => r !== null);
+  // `pnpm t` / `pnpm tst` / `npm t` are documented aliases for the
+  // `test` script, not scripts named `t` (oxc-project/oxc runs
+  // `pnpm t -u` for vitest snapshot updates). Explicit `pnpm run t`
+  // above stays literal.
+  const aliased = (mgr === "pnpm" || mgr === "npm") && (sub === "t" || sub === "tst")
+    ? "test" : sub;
+  if ((mgr === "npm" || mgr === "bun") && !RUNLESS_LIFECYCLE.has(aliased)) return [];
+  return [mk(aliased, true)].filter((r): r is Reference => r !== null);
 }
 
 /**
@@ -745,7 +793,8 @@ export function extractReferences(content: string): Reference[] {
     // is an example of the syntax, not a reference. Code spans, including
     // double-backtick spans used to quote code that itself contains
     // backticks: `` `src/x.ts` ``.
-    const prose = text.replace(/(`+)([^\n]+?)\1/g, (_whole, _ticks: string, inner: string) => {
+    const prose = text.replace(/(`+)([^\n]+?)\1/g,
+      (_whole: string, _ticks: string, inner: string, offset: number, wholeLine: string) => {
       const v = inner.trim().replace(/^`+|`+$/g, "").trim();
       // Quoted Markdown link/image syntax is an example, not a path
       // (`app/[slug]/page.tsx` has brackets but no `](`, and stays checked).
@@ -753,7 +802,22 @@ export function extractReferences(content: string): Reference[] {
       const before = refs.length;
       extractScripts(v, line, true, refs);
       if (refs.length === before) {
-        const p = parsePathRef(v);
+        // Context that makes the token not a path reference at all:
+        // an anti-example immediately governed by a negation
+        // ("`test/` (NOT `spec/` - Rails uses Minitest)", rails/rails —
+        // a verb in between, "do not edit `src/x.ts`", stays checked);
+        // an `owner/repo` slug named as one ("`supabase/troubleshooting`
+        // repo", supabase/supabase, where the owner happens to also be
+        // a root directory); a branch-name prefix ("Branch names must
+        // start with `claude/`", oven-sh/bun).
+        const beforeText = wholeLine.slice(0, offset);
+        const afterText = wholeLine.slice(offset + _whole.length);
+        const antiExample = /\b(?:not|never|no)\s*$/i.test(beforeText);
+        const repoSlug = /^[\w.-]+\/[\w.-]+$/.test(v) &&
+          /^\s+(?:repo|repository)\b/i.test(afterText);
+        const branchPrefix = /^[\w.-]+\/$/.test(v) &&
+          /\bbranch(?:es| names?)?\b[^`]*\b(?:start with|starts with|prefix)/i.test(beforeText);
+        const p = antiExample || repoSlug || branchPrefix ? null : parsePathRef(v);
         if (p) refs.push({ kind: "path", value: p.value, line,
           ...(p.symbol ? { symbol: p.symbol } : {}) });
       }
@@ -1257,6 +1321,9 @@ interface Pkg {
 const BIN_ALIASES: Record<string, string> = {
   typescript: "tsc", "@playwright/test": "playwright", "@biomejs/biome": "biome",
   "@angular/cli": "ng", "@nestjs/cli": "nest", "vue-tsc": "vue-tsc",
+  // angular/angular runs `pnpm bazel test ...`: @bazel/bazelisk ships
+  // both `bazelisk` and `bazel` binaries (its own scripts call `bazel`).
+  "@bazel/bazelisk": "bazel",
 };
 
 type PkgCache = Map<string, Pkg | null>;
@@ -1541,9 +1608,22 @@ function nearestPkg(root: string, dir: string, cache?: PkgCache): Pkg | null {
  * reference that exists *somewhere* in the repo is not drift; one that
  * exists nowhere is. Fixture/snapshot paths only satisfy references that
  * themselves point into fixtures, so a deleted real file is not masked by
- * a test fixture with the same suffix.
+ * a test fixture with the same suffix — with one exception: a *bare*
+ * reference (single segment, `width.toml`, `pass/`) is shorthand for the
+ * file/dir under discussion, which in formatter/parser repos is a
+ * fixture case (oxc-project/oxc cites fixture basenames throughout its
+ * crate guides); a bare name is already satisfied by any same-named
+ * file anywhere, so excluding fixtures there bought no precision and
+ * cost many warnings. Paths under generated segments are weak the same
+ * way: they satisfy bare references and references pointing into
+ * generated dirs, never a multi-segment source reference that a stale
+ * build could mask.
  */
 const FIXTURE_SEGMENTS = new Set(["__fixtures__", "__snapshots__", "fixtures"]);
+const WEAK_SEGMENTS = new Set([
+  ...FIXTURE_SEGMENTS, ...GENERATED_ANYWHERE,
+  "build", "out", "target", "vendor", "generated", "tmp", ".tmp",
+]);
 
 interface PathIndex {
   suffix: Map<string, number>;
@@ -1554,7 +1634,7 @@ interface PathIndex {
 }
 
 function buildPathIndex(root: string): PathIndex {
-  const index = new Map<string, number>(); // suffix -> 1 = real path, 2 = fixture path
+  const index = new Map<string, number>(); // suffix -> 1 = real path, 2 = weak (fixture/generated) path
   const paths = new Set<string>();
   let truncated = false;
   const seen = new Set<string>();
@@ -1569,7 +1649,7 @@ function buildPathIndex(root: string): PathIndex {
     else truncated = true;
     if (index.size >= MAX_INDEX_ENTRIES) return;
     const segs = rel.split("/");
-    const flag = segs.some((s) => FIXTURE_SEGMENTS.has(s)) ? 2 : 1;
+    const flag = segs.some((s) => WEAK_SEGMENTS.has(s)) ? 2 : 1;
     for (let i = Math.max(0, segs.length - 8); i < segs.length; i++) {
       const suffix = segs.slice(i).join("/");
       index.set(suffix, (index.get(suffix) ?? 0) | flag);
@@ -1587,7 +1667,14 @@ function buildPathIndex(root: string): PathIndex {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (SKIP_DIRS.has(e.name)) continue;
+      // Descend into generated-named dirs (dist/, coverage/, target/, ...)
+      // for the index, marking everything under them weak (flag 2): a
+      // real source tree can live under such a name — oxc's conformance
+      // fixtures are in `tasks/coverage/misc/pass/`, and skipping
+      // `coverage` wholesale made bare `pass/`/`fail/` references warn
+      // even though the dirs exist. node_modules/.git/.venv stay
+      // unindexed: huge, and never the referent of a rule-file path.
+      if (e.name === "node_modules" || e.name === ".git" || e.name === ".venv") continue;
       add(relative(root, join(dir, e.name)).split(sep).join("/"));
       // Dirent.isDirectory() is false for symlinks: symlinked dirs are not
       // followed into the index (cycle/escape safety); exact checks still see them.
@@ -1743,26 +1830,65 @@ function extractDirectives(content: string): Directives {
       return;
     }
     const text = blankHtmlComments(raw, comments).replace(/~~[^~]*~~/g, " ");
-    const neg = text.match(/\b(?:never|do not|don't|must not|avoid|forbidden)\b[^.\n]{0,40}?\b(?:use\s+|using\s+)?(npm|pnpm|yarn|bun)\b/i);
-    if (neg) out.pkgNegative.push({ line, value: neg[1].toLowerCase() });
+    // A manager name that is really a module specifier (`bun:test`) or
+    // the head of a backticked command (`bun test`, `npm test`) is not a
+    // package-manager slot: oven-sh/bun's "Never use `bun test`" forbids
+    // a command, and its test rules' "Use `bun:test`" names a module —
+    // reading both as manager slots manufactured a conflict. A slot is
+    // the bare name, or the name alone in backticks, not followed by
+    // `:`/`-` (a different tool/specifier).
+    const isSlot = (m: RegExpMatchArray, openTick: string, closeTick: string): boolean => {
+      const after = text[m.index! + m[0].length] ?? "";
+      if (after === ":" || after === "-") return false;
+      if (openTick && closeTick !== "`") return false; // `bun test`: a command
+      return true;
+    };
+    for (const neg of text.matchAll(/\b(?:never|do not|don't|must not|avoid|forbidden)\b[^.\n]{0,40}?\b(?:use\s+|using\s+)?(`?)(npm|pnpm|yarn|bun)(`?)\b/gi)) {
+      if (!isSlot(neg, neg[1], neg[3])) continue;
+      const value = neg[2].toLowerCase();
+      if (!out.pkgNegative.some((x) => x.line === line && x.value === value))
+        out.pkgNegative.push({ line, value });
+    }
     // Positive slot is independent: "Use pnpm. Never run npm test." carries
     // both. A "use X" immediately governed by a negation is not positive.
-    for (const pos of text.matchAll(/\b(?:use|using|prefer|package manager(?:\s+is)?\s*[:：]?)\s+`?(npm|pnpm|yarn|bun)`?\b/gi)) {
+    for (const pos of text.matchAll(/\b(?:use|using|prefer|package manager(?:\s+is)?\s*[:：]?)\s+(`?)(npm|pnpm|yarn|bun)(`?)\b/gi)) {
+      if (!isSlot(pos, pos[1], pos[3])) continue;
       const before = text.slice(Math.max(0, pos.index - 24), pos.index);
       if (/\b(?:never|do not|don't|must not|avoid|forbidden|not)\b[^.]*$/i.test(before)) continue;
-      out.pkgPositive.push({ line, value: pos[1].toLowerCase() });
+      out.pkgPositive.push({ line, value: pos[2].toLowerCase() });
       break;
     }
-    const slot = text.match(/^\s*(?:[-*]\s*)?(?:package manager|包管理器)\s*[:：]\s*`?(npm|pnpm|yarn|bun)`?/i);
-    if (slot && !out.pkgPositive.some((x) => x.line === line))
-      out.pkgPositive.push({ line, value: slot[1].toLowerCase() });
-    const polarity = /\b(?:never|do not|don't|must not|avoid|forbidden)\b/i.test(text) ? out.forbidden
-      : /\b(?:always|must|required)\b/i.test(text) ? out.required : null;
-    if (polarity)
-      for (const m of text.matchAll(/`([^`]{3,80})`/g)) {
-        const token = m[1].trim().toLowerCase().replace(/\s+/g, " ");
-        if (token && !polarity.has(token)) polarity.set(token, line);
-      }
+    const slot = text.match(/^\s*(?:[-*]\s*)?(?:package manager|包管理器)\s*[:：]\s*(`?)(npm|pnpm|yarn|bun)(`?)/i);
+    if (slot && isSlot(slot, slot[1], slot[3]) &&
+        !out.pkgPositive.some((x) => x.line === line))
+      out.pkgPositive.push({ line, value: slot[2].toLowerCase() });
+    // Polarity governs only tokens it actually reaches: a token shortly
+    // after the polarity word in the same clause ("never run `npm
+    // test`"), or immediately before it ("`npm test` is required").
+    // Whole-line assignment flagged oven-sh/bun: a root line containing
+    // "...must be freed..." made every backticked token on the line
+    // (`Drop`, mentioned far earlier) "required", contradicting the
+    // nested arena rule "Don't rely on `Drop`".
+    const negWords = [...text.matchAll(/\b(?:never|do not|don't|must not|avoid|forbidden)\b/gi)];
+    const posWords = [...text.matchAll(/\b(?:always|must|required)\b/gi)];
+    const governed = (words: RegExpMatchArray[], start: number, end: number): boolean =>
+      words.some((w) => {
+        const wEnd = w.index! + w[0].length;
+        if (start >= wEnd && start - wEnd <= 60)
+          return !/[.;]\s/.test(text.slice(wEnd, start));
+        if (end <= w.index! && w.index! - end <= 12)
+          return !/[.;]\s/.test(text.slice(end, w.index!));
+        return false;
+      });
+    for (const m of text.matchAll(/`([^`]{3,80})`/g)) {
+      const token = m[1].trim().toLowerCase().replace(/\s+/g, " ");
+      if (!token) continue;
+      const start = m.index!;
+      const end = start + m[0].length;
+      const polarity = governed(negWords, start, end) ? out.forbidden
+        : governed(posWords, start, end) ? out.required : null;
+      if (polarity && !polarity.has(token)) polarity.set(token, line);
+    }
   });
   return out;
 }
@@ -1888,7 +2014,11 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
   const getPathIndex = (): PathIndex => (pathIndex ??= buildPathIndex(root));
   const existsSomewhere = (clean: string): boolean => {
     const suffixIndex = getPathIndex().suffix;
-    const wantFixture = clean.split("/").some((s) => FIXTURE_SEGMENTS.has(s));
+    // Weak (fixture/generated) paths satisfy references that point into
+    // weak dirs, and bare single-segment references (fixture-case
+    // shorthand); see WEAK_SEGMENTS.
+    const wantWeak = !clean.includes("/") ||
+      clean.split("/").some((s) => WEAK_SEGMENTS.has(s));
     const variants = [clean];
     if (!PATH_EXT.test(clean)) {
       // Extensionless import (`./generate-auth-url`) and directory index.
@@ -1900,7 +2030,7 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
       for (const ext of [".ts", ".tsx", ".mts"]) variants.push(clean.replace(/\.(js|mjs|cjs)$/, ext));
     return variants.some((v) => {
       const flags = suffixIndex.get(v) ?? 0;
-      return wantFixture ? flags !== 0 : (flags & 1) !== 0;
+      return wantWeak ? flags !== 0 : (flags & 1) !== 0;
     });
   };
 
@@ -1948,7 +2078,9 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
     const byBasename = new Map<string, string[]>();
     const byDirStem = new Map<string, string[]>();
     for (const p of getPathIndex().paths) {
-      if (p.split("/").some((seg) => FIXTURE_SEGMENTS.has(seg))) continue;
+      // Rename suggestions must point at real source, not a fixture copy
+      // or a stale build artifact under dist//coverage//target/.
+      if (p.split("/").some((seg) => WEAK_SEGMENTS.has(seg))) continue;
       const base = basename(p);
       byBasename.set(base, [...(byBasename.get(base) ?? []), p]);
       const dot = base.lastIndexOf(".");

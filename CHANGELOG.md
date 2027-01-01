@@ -141,6 +141,36 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Second real-repository corpus round (2027-01-01): 12 repositories
+  outside the v1.0.0 tuning set (biome, oxc, prisma, supabase, ruff,
+  deno, bun, TypeScript, angular, rails, home-assistant, duckdb; 71
+  rule files, skeleton scan via the GitHub API, every diagnostic
+  adjudicated by hand): 116 diagnostics / 5 errors before, 76 / 0
+  after, no new diagnostics. All five errors were false positives:
+  selector flags after `run` (`pnpm run -F docs test:local:unwatch`,
+  supabase) now target that package instead of reading `docs` as the
+  script; `pnpm t`/`tst` and `npm t`/`tst` resolve to the `test`
+  script they alias (oxc; explicit `pnpm run t` stays literal);
+  `@bazel/bazelisk` joins the dependency-binary aliases (`pnpm bazel`,
+  angular). Warnings fixed: `conflicting-directive` no longer reads
+  `bun:test` or `` `bun test` `` as package-manager slots, and polarity
+  words only govern tokens they reach in the same clause (bun's
+  `` `Drop` ``); bare single-segment references (`width.toml`,
+  `pass/`) are satisfied by fixture/generated copies while
+  multi-segment source references still cannot be masked by them, and
+  the path index descends into generated-named dirs (oxc's
+  `tasks/coverage/misc/pass/`) marking contents weak instead of
+  skipping `coverage` wholesale; `compile_commands.json`,
+  `generated.*`, cargo `target/` segments and `foo` placeholder names
+  are never flagged; anti-examples ("NOT `spec/`"), repo slugs
+  ("`supabase/troubleshooting` repo") and branch prefixes
+  ("Branch names must start with `claude/`") are not path references.
+  Remaining 76 are 14 budget warnings and 62 `missing-path` warnings
+  (external-repo paths, generated/not-checked-in files, a few
+  plausible true drifts). Excerpts with provenance live in
+  `test/corpus/` (see its README for method, per-repo numbers and
+  adjudication), locked by `test/corpus.test.ts` including negative
+  cases that must still flag.
 - Documentation truthfulness audit: README now states up front that npm
   latest is 1.0.0 and the 1.1.0 features it describes are unreleased;
   the rule table gains the missing `unreadable-file` row and the exact

@@ -1,1 +1,1 @@
-{"exclude":["examples/**"]}
+{"exclude":["examples/**","test/corpus/**"]}
