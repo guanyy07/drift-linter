@@ -8,6 +8,32 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Symbol-level checks: a `path#symbol` reference in a code span, link
+  or `@import` (`src/index.ts#createAgent`, `#default` for the default
+  export) is verified against the file's actual exports — new
+  `missing-symbol` rule, error by default (opt-in syntax), with a
+  closest-export suggestion when one is obvious. The scan is
+  hand-written and zero-dependency (comments, strings, template
+  literals and regexes masked; declarations, export lists/aliases,
+  re-exports, type exports, destructuring and CommonJS shapes read
+  statically). Relative `export * from` chains are followed (cycles
+  included; the default is never re-exported); external/unresolvable
+  re-exports and dynamic export sets (`module.exports = value`,
+  `export = foo`) are unverifiable and never flagged. Resolution
+  mirrors the path rules (exact, then extensionless / directory-index /
+  compiled-name variants, then exists-somewhere suffix for code spans;
+  links stay strict). A missing file yields only the usual
+  `missing-path`/`dead-link` (reference keeps the symbol, rename
+  suggestion included) and `--fix` never rewrites symbol references.
+  Only JS/TS (or extensionless) targets are supported: a symbol
+  reference into another language's source (`main.py#run`) fails
+  closed with an explicit diagnostic, while Markdown anchors, data
+  pointers (`package.json#scripts`) and `#L10` line anchors keep their
+  previous meaning. Baseline identity includes the symbol,
+  `--changed-only` reacts to edits of the referenced file, and SARIF
+  carries the rule id plus a `symbol` property. References without a
+  symbol produce byte-identical output. Library: `extractExports`,
+  `parsePathRef`.
 - Git-aware rename detection + safe `--fix`: a dead reference now names
   where the file went when that is unambiguous — git-recorded renames
   (chains resolved, newest rename of a recreated path wins, unanimous

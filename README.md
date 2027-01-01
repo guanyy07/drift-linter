@@ -17,7 +17,8 @@ Typecheck the contract between your agent rules and your repo —
 `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and Cursor rules rot silently: modules
 get deleted, scripts get renamed, and your coding agent keeps following a map
 of a repo that no longer exists. Drift Linter checks the *executable
-contract* in those files — referenced paths and package scripts — against the
+contract* in those files — referenced paths, package scripts and
+`path#symbol` exports — against the
 real repository, and can compile one source rules file into every agent
 format so the copies cannot drift from each other either.
 
@@ -83,6 +84,7 @@ pkg/AGENTS.md:3  warn  conflicting-directive  Directive conflict: this file requ
 | --- | --- | --- |
 | `dead-link` | `error` | A Markdown link target does not exist (relative to the rule file or the repo root). Strict, because links have defined semantics. Links escaping the repo root are treated as sibling-checkout references and skipped, unless the target exists inside the repo (one `../` too many). |
 | `missing-script` | `error` | A referenced `npm`/`pnpm`/`yarn`/`bun` script — or a `turbo` task / `nx` target — is not defined where it should be (see monorepo resolution below). |
+| `missing-symbol` | `error` | A `path#symbol` reference (`src/index.ts#createAgent`) names an export the file no longer has — or a symbol in a non-JS/TS source file, which cannot be verified. Opt-in syntax, so an error by default; anything the static scan cannot decide is never flagged (see [symbol-level checks](#symbol-level-checks)). |
 | `oversized-instructions` | `warn` | The AGENTS.md chain (root → nested, `AGENTS.override.md` wins its directory) exceeds the 32 KiB budget Codex loads by default (`project_doc_max_bytes`): the tail is truncated and deeper files can be dropped entirely. Reported once, where the chain first crosses. Raise `maxInstructionBytes` if you raised the Codex limit. |
 | `token-budget` | `warn` | A rule file exceeds ~4,000 estimated tokens (CJK ≈ 1 token/char, else ~4 chars/token — an estimate, not a tokenizer). It is paid on every agent turn. `maxRuleFileTokens` configures it; `0` disables. |
 | `shadowed-rule-file` | `warn` | `AGENTS.md` sits next to `AGENTS.override.md` in the same directory: Codex reads the override only, so the plain file never reaches the agent. |
@@ -96,10 +98,12 @@ exists in the wrong package (`src/index.ts` in a sibling) passes
 `missing-path`; a common script name (`build`, `test`) defined in some
 workspace package passes an untargeted reference from the root rules;
 fixture/snapshot paths do *not* satisfy references that don't point into
-fixtures, so deleted real files are not masked by test data; link
+fixtures, so deleted real files are not masked by test data; Markdown
 *fragments/anchors* are stripped, not validated (`docs/guide.md#setup`
 checks the file, not the heading — anchor checking is link-checker
-territory); Windows-style backslash paths (`docs\guide.md`) are not
+territory; on JS/TS files `#name` is a symbol reference instead, see
+below, while `#L10` line anchors stay stripped); Windows-style
+backslash paths (`docs\guide.md`) are not
 checked. Targeted
 commands (`--filter`, `cd <dir> &&`) and `dead-link` stay strict. Paths are
 matched case-sensitively, so `.github/PULL_REQUEST_TEMPLATE.md` vs an actual
@@ -161,7 +165,8 @@ Suppress a single line with `<!-- drift-ignore -->`, or the next line with
 
 No `.drift-linter.json` required. Out of the box: rule files are
 discovered across the tree; `dead-link` / `missing-script` /
-`unreadable-file` are errors and fail the run; `missing-path` and the
+`missing-symbol` / `unreadable-file` are errors and fail the run;
+`missing-path` and the
 structural/budget rules (`oversized-instructions`, `token-budget`,
 `shadowed-rule-file`, `conflicting-directive`,
 `duplicate-instructions`) are warnings and **do not** fail CI until you
@@ -288,6 +293,75 @@ Git history is read only when a dead path was found (newest 1000
 commits, bounded), so clean repos never pay for it; outside a git repo
 the heuristics still work. Library: `lintRepo(root, { renames })`,
 `parseGitRenames`, `applyFixes`.
+
+## Symbol-level checks
+
+Paths rot, and so do the exports your rules point agents at. Name one
+with `path#symbol` in a code span, a Markdown link or an `@import`, and
+drift-linter checks the file still exports it:
+
+```markdown
+- Entry point: `src/index.ts#createAgent`; default export: `src/widget.tsx#default`
+- See [the API](src/api.ts#fetchUser) and @src/util.ts#debounce
+```
+
+```console
+AGENTS.md:3  error  missing-symbol  Symbol "createAgents" is not exported by "src/index.ts" — did you mean "createAgent"?
+```
+
+Semantics, deliberately narrow (a hand-written, zero-dependency scan —
+no TypeScript compiler, comments/strings/template literals/regexes
+masked out so a mentioned `export` cannot satisfy a reference):
+
+- **What counts as an export:** `export const/function/class/interface/
+  type/enum/namespace` declarations (including destructuring and
+  multi-declarator lists), `export { foo, bar as baz }`,
+  `export { foo } from "./x"`, `export * as ns from "./x"`, type-only
+  exports, string-named exports, and the CommonJS shapes
+  (`exports.foo =`, `module.exports = { foo }`,
+  `Object.defineProperty(exports, "foo", ...)`). `#default` means
+  `export default` or `export { x as default }`.
+- **`export * from`:** relative specifiers are followed (chains and
+  cycles included), so re-exported names count. `export *` never
+  re-exports the default, so `#default` is decidable either way. An
+  external (`export * from "some-package"`) or unresolvable re-export,
+  and dynamic export sets (`module.exports = buildExports()`,
+  `export = foo`), make a named symbol **unverifiable — never
+  flagged**, rather than guessed at.
+- **Resolution** mirrors the path rules: exact file first (rule-file
+  directory, then repo root — nearest wins), then module variants
+  (extensionless `src/entry#boot`, directory index `src/feature#Widget`,
+  compiled name `src/compiled.js#run` citing `compiled.ts`). Code-span
+  references also resolve by suffix anywhere in the repo, like
+  `missing-path`: with several candidate files the symbol only has to
+  exist in one, and is flagged only when every candidate definitively
+  lacks it. Links stay strict, like `dead-link`.
+- **A missing file is one diagnostic, not two:** you get the usual
+  `missing-path` / `dead-link` (reference shown with the symbol,
+  rename suggestion included when unambiguous), never an additional
+  `missing-symbol`. `--fix` **never rewrites symbol references** —
+  which symbol the moved file exports under is a human decision.
+- **Only JS/TS** (`.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`, or
+  extensionless). A symbol reference into another language's source
+  (`scripts/tool.py#main`) is a `missing-symbol` error saying it
+  cannot be verified — fail-closed, not silently passed. Fragments on
+  Markdown/data/config files are anchors/pointers, not symbols, and
+  keep their old meaning: `docs/guide.md#setup` and
+  `package.json#scripts` check the file only, as does the GitHub line
+  anchor `src/index.ts#L10`.
+- **Interplay:** baseline identity includes the symbol
+  (`src/index.ts#foo` and `src/index.ts#bar` are separate debt);
+  `--changed-only` surfaces symbol drift when the rule file or the
+  referenced file changed; SARIF carries the `missing-symbol` rule id
+  and a `symbol` property; `severity`, `ignoreReferences`
+  (`"src/index.ts#foo"`), `ignorePaths` and `drift-ignore` all apply.
+  Library: `extractExports(source)`, `parsePathRef`.
+
+Known limits, all in the miss-not-false-positive direction: exports
+inside `declare module` / `namespace` blocks and JSX text that
+literally reads `export const foo` count as exports; a re-export
+target changed without its re-exporting file is not surfaced by
+`--changed-only`.
 
 ## CI usage
 
@@ -425,6 +499,13 @@ when `nx.json` declares plugins, unlisted targets are never flagged
 because plugins infer targets from config files. Unknown
 filters/projects are never flagged either.
 
+**Why wasn't a missing export behind `export * from "some-package"` flagged?**
+Because it cannot be decided offline: the package may well export it.
+Relative `export * from "./impl"` chains *are* followed and checked;
+external or unresolvable re-exports make the symbol unverifiable, and
+unverifiable is never flagged. `#default` is still checked — `export *`
+never re-exports the default.
+
 **Is the token count exact?**
 No — it is a documented estimate (CJK ≈ 1 token/char, everything else
 ~4 chars/token), good enough for a budget warning and never used for
@@ -447,7 +528,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 - [x] `--changed-only` / `--since <ref>` and baseline mode for incremental adoption
 - [x] Task-runner awareness (`turbo`, `nx`)
 - [x] `pnpm-workspace.yaml` globs
-- [ ] Symbol-level checks (does `src/index.ts` still export `foo`?)
+- [x] Symbol-level checks (does `src/index.ts` still export `foo`?)
 - [x] SARIF output for GitHub code scanning (`--sarif`)
 
 ## Contributing

@@ -4,12 +4,20 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 export type Severity = "error" | "warn";
 export type RuleId =
-  | "dead-link" | "missing-path" | "missing-script" | "unreadable-file"
+  | "dead-link" | "missing-path" | "missing-script" | "missing-symbol"
+  | "unreadable-file"
   | "oversized-instructions" | "token-budget" | "shadowed-rule-file"
   | "conflicting-directive" | "duplicate-instructions";
 export interface Diagnostic {
   file: string; line: number; rule: RuleId; severity: Severity;
   message: string; reference: string;
+  /**
+   * Exported symbol named by a `path#symbol` reference (`missing-symbol`,
+   * and the `missing-path`/`dead-link` for a symbol reference whose file
+   * is gone). `reference` keeps the full `path#symbol` text as written,
+   * so baseline identity distinguishes symbols in the same file.
+   */
+  symbol?: string;
   /**
    * Repo-relative path the dead reference probably moved to, when that is
    * unambiguous: a git-recorded rename, a unanimously renamed directory,
@@ -118,7 +126,7 @@ const COMMITTED_DOT_DIRS = new Set([
 
 const CONFIG_KEYS = new Set(["ignorePaths", "ignoreReferences", "ignoreScripts", "exclude", "ruleFiles", "severity", "maxInstructionBytes", "maxRuleFileTokens"]);
 const RULE_IDS = new Set<string>([
-  "dead-link", "missing-path", "missing-script", "unreadable-file",
+  "dead-link", "missing-path", "missing-script", "missing-symbol", "unreadable-file",
   "oversized-instructions", "token-budget", "shadowed-rule-file",
   "conflicting-directive", "duplicate-instructions",
 ]);
@@ -306,6 +314,65 @@ export function normalizePathRef(
   return v;
 }
 
+/** A JS/TS identifier (Unicode letters allowed), the shape of an export name. */
+const SYMBOL_NAME = /^[$_\p{L}][$_\p{L}\p{N}\u200c\u200d]*$/u;
+/** Markdown files: `#fragment` is a heading anchor, never a symbol. */
+const MARKDOWN_EXT = /\.(md|mdc|markdown)$/i;
+/** JS/TS module extensions that support symbol checks. */
+const JS_MODULE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+/**
+ * Other languages' source files: `main.py#run` reads as a symbol
+ * reference, so it is diagnosed as unsupported (fail-closed) instead
+ * of silently passing. Data/doc/config fragments are pointers, not
+ * symbols — `package.json#scripts`, `docs/guide.md#setup`,
+ * `styles.css#header` keep their pre-existing anchor semantics and
+ * only the file is checked.
+ */
+const UNSUPPORTED_CODE_EXT =
+  /\.(?:py|rb|rs|go|java|kt|kts|swift|c|h|cpp|cxx|hpp|cs|php|vue|svelte|astro|ex|exs|erl|hs|ml|scala|clj|lua|pl|jl|dart|groovy|sh|bash|zsh|fish|ps1|sql|proto)$/i;
+
+export interface ParsedPathRef {
+  value: string;
+  /** Exported symbol from a `path#symbol` reference, when present. */
+  symbol?: string;
+}
+
+/**
+ * `normalizePathRef`, plus symbol references: `src/index.ts#foo` asks not
+ * just "does the file exist?" but "does it still export `foo`?". The
+ * fragment is a symbol only when it is a plain identifier — `#L10` /
+ * `#L10-L20` are GitHub line anchors and stay stripped, as do Markdown
+ * heading anchors (`docs/guide.md#setup` checks the file, not the
+ * heading). Symbol references are recorded for JS/TS and extensionless
+ * paths, and for other languages' source files (`main.py#run`) so the
+ * linter can diagnose them as unsupported instead of silently passing;
+ * fragments on data/doc/config files are pointers and stay stripped.
+ * References without a symbol return exactly what `normalizePathRef`
+ * returned before.
+ */
+export function parsePathRef(
+  raw: string,
+  opts: { decode?: boolean; allowSpace?: boolean } = {},
+): ParsedPathRef | null {
+  const v = raw.trim().replace(/[),;]+$/, "");
+  const hash = v.lastIndexOf("#");
+  if (hash > 0) {
+    const fragment = v.slice(hash + 1).replace(/\.$/, "");
+    const pathPart = v.slice(0, hash);
+    const cleanPart = pathPart.replace(/[),;]+$/, "");
+    const symbolShaped = JS_MODULE_EXT_RE.test(cleanPart) ||
+      UNSUPPORTED_CODE_EXT.test(cleanPart) ||
+      !/\.[A-Za-z0-9]+$/.test(cleanPart.replace(/\/$/, ""));
+    if (SYMBOL_NAME.test(fragment) && !/^L\d+(?:-L\d+)?$/.test(fragment) &&
+        !MARKDOWN_EXT.test(cleanPart) && symbolShaped) {
+      const value = normalizePathRef(pathPart, opts);
+      return value ? { value, symbol: fragment } : null;
+    }
+  }
+  const value = normalizePathRef(raw, opts);
+  return value ? { value } : null;
+}
+
 export type ScriptScope =
   | { type: "default" }                       // nearest package.json upward + repo root
   | { type: "dir"; dir: string }              // cd <dir> && ..., --prefix/--dir
@@ -314,8 +381,11 @@ export type ScriptScope =
 
 export interface Reference {
   kind: "link" | "path" | "script";
+  /** Path as written, without any `#symbol` fragment. */
   value: string;
   line: number;
+  /** Exported symbol named by a `path#symbol` reference, when present. */
+  symbol?: string;
   scope?: ScriptScope;
   /** Script referenced without `run` (`pnpm tsx`): may be a dependency binary, not a script. */
   runless?: boolean;
@@ -684,8 +754,9 @@ export function extractReferences(content: string): Reference[] {
       const before = refs.length;
       extractScripts(v, line, true, refs);
       if (refs.length === before) {
-        const p = normalizePathRef(v);
-        if (p) refs.push({ kind: "path", value: p, line });
+        const p = parsePathRef(v);
+        if (p) refs.push({ kind: "path", value: p.value, line,
+          ...(p.symbol ? { symbol: p.symbol } : {}) });
       }
       return " ";
     });
@@ -693,26 +764,31 @@ export function extractReferences(content: string): Reference[] {
     // Footnote definitions (`[^1]: ...`) are prose, not path references.
     const refDef = prose.match(/^\s{0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)/);
     if (refDef) {
-      const v = normalizePathRef(refDef[1], { decode: true, allowSpace: refDef[1].startsWith("<") });
-      if (v) refs.push({ kind: "link", value: v, line });
+      const v = parsePathRef(refDef[1], { decode: true, allowSpace: refDef[1].startsWith("<") });
+      if (v) refs.push({ kind: "link", value: v.value, line,
+        ...(v.symbol ? { symbol: v.symbol } : {}) });
     }
     // Markdown links (not images: badges/assets are not contract references).
     // Destinations may contain balanced parentheses (`docs/file(1).md`),
     // angle-bracket form with spaces (`<docs/my file.md>`), and an optional
     // title — parse the destination instead of stopping at the first `)`.
     for (const dest of linkDestinations(prose)) {
-      const v = normalizePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
-      if (v) refs.push({ kind: "link", value: v, line });
+      const v = parsePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
+      if (v) refs.push({ kind: "link", value: v.value, line,
+        ...(v.symbol ? { symbol: v.symbol } : {}) });
     }
     // HTML anchors are links too (`<a href="docs/guide.md">`).
     for (const m of prose.matchAll(/<a\s[^>]*href\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
-      const v = normalizePathRef(m[1] ?? m[2], { decode: true, allowSpace: true });
-      if (v) refs.push({ kind: "link", value: v, line });
+      const v = parsePathRef(m[1] ?? m[2], { decode: true, allowSpace: true });
+      if (v) refs.push({ kind: "link", value: v.value, line,
+        ...(v.symbol ? { symbol: v.symbol } : {}) });
     }
-    // @imports (Claude Code / Gemini CLI): @docs/foo.md, @./local.md
-    for (const m of prose.matchAll(/(?:^|\s)@(\.?\.?\/[^\s`]+|[\p{L}\p{N}._-]+\/[^\s`]*\.[A-Za-z0-9]+)/gu)) {
-      const v = normalizePathRef(m[1]);
-      if (v) refs.push({ kind: "path", value: v, line });
+    // @imports (Claude Code / Gemini CLI): @docs/foo.md, @./local.md,
+    // and symbol references: @src/index.ts#foo
+    for (const m of prose.matchAll(/(?:^|\s)@(\.?\.?\/[^\s`]+|[\p{L}\p{N}._-]+\/[^\s`]*\.[A-Za-z0-9]+(?:#[$_\p{L}][$_\p{L}\p{N}\u200c\u200d]*)?)/gu)) {
+      const v = parsePathRef(m[1]);
+      if (v) refs.push({ kind: "path", value: v.value, line,
+        ...(v.symbol ? { symbol: v.symbol } : {}) });
     }
     // Prose: only explicit `run` / targeted forms count as script references.
     extractScripts(prose, line, false, refs);
@@ -720,11 +796,452 @@ export function extractReferences(content: string): Reference[] {
   // De-duplicate identical references on the same line.
   const seen = new Set<string>();
   return refs.filter((r) => {
-    const key = `${r.kind}:${r.value}:${r.line}:${JSON.stringify(r.scope ?? null)}:${r.runless ?? false}`;
+    const key = `${r.kind}:${r.value}#${r.symbol ?? ""}:${r.line}:${JSON.stringify(r.scope ?? null)}:${r.runless ?? false}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
+}
+
+// ---------------------------------------------------------------- symbols
+//
+// Symbol-level checks: does `src/index.ts` still export `foo`? The scan
+// is deliberately lightweight and dependency-free — no TypeScript
+// compiler. Comments, string contents, template literals and regex
+// literals are masked out first (same length, newlines kept), so an
+// `export` mentioned in prose, a string or a test fixture string cannot
+// satisfy a reference; then the export statements are read off the
+// masked code. What cannot be enumerated statically is reported as
+// `unverifiable` / `starFrom` and never flagged: precision over recall,
+// like the rest of this linter. Known limits: JSX text that literally
+// reads `export const foo` counts as an export (a miss, never a false
+// positive), and exports inside `declare module` / `namespace` blocks
+// count as module exports for the same reason.
+
+export interface ModuleExports {
+  /** Named exports declared in this file (not via `export *`). */
+  names: Set<string>;
+  /** An `export default` / `export =` / `module.exports =` is present. */
+  hasDefault: boolean;
+  /**
+   * `export * from "<spec>"` specifiers, unresolved. The caller follows
+   * relative ones; external or unresolvable ones make a missing name
+   * unverifiable rather than drift. `export *` never re-exports the
+   * default, so `#default` stays decidable either way.
+   */
+  starFrom: string[];
+  /**
+   * The export set cannot be enumerated (`module.exports = someValue`,
+   * `export = foo`, computed/spread keys, ...): a named symbol may
+   * exist that this scan cannot see, so it must not be flagged.
+   */
+  unverifiable: boolean;
+}
+
+const ID_SRC = String.raw`[$_\p{L}][$_\p{L}\p{N}\u200c\u200d]*`;
+const ID_RE = new RegExp(`^${ID_SRC}$`, "u");
+
+/**
+ * Blank comments, string/template contents and regex literals, keeping
+ * length and newlines so offsets still line up. String literal values
+ * are recorded by opening-quote offset (export specifiers and
+ * string-named exports need them after masking). A regex literal is
+ * recognised by the previous significant token (the usual heuristic);
+ * a candidate containing `<` is left alone — in .tsx that is far more
+ * likely a JSX closing tag than a regex, and masking it could swallow
+ * a real export later on the line.
+ */
+function maskJsSource(src: string): { masked: string; literals: Map<number, string> } {
+  const out = src.split("");
+  const literals = new Map<number, string>();
+  const blank = (a: number, b: number): void => {
+    for (let k = a; k < b && k < out.length; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  const unescape = (raw: string): string =>
+    raw.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)/gs, (_m, esc: string) => {
+      if (esc.startsWith("u{")) {
+        const cp = parseInt(esc.slice(2, -1), 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      }
+      if (esc.startsWith("u")) return String.fromCharCode(parseInt(esc.slice(1), 16));
+      if (esc.startsWith("x")) return String.fromCharCode(parseInt(esc.slice(1), 16));
+      return { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", "0": "\0" }[esc] ?? esc;
+    });
+  // Each scanner returns the index just past the construct it consumed.
+  const scanString = (i: number): number => {
+    const quote = src[i];
+    let j = i + 1;
+    while (j < src.length && src[j] !== "\n") {
+      if (src[j] === "\\") { j += 2; continue; }
+      if (src[j] === quote) break;
+      j++;
+    }
+    // No closing quote on the line: not a string — an apostrophe in JSX
+    // text (`<p>don't</p>`). Masking to end-of-line could swallow a
+    // real export; leaving it literal can only cause a miss.
+    if (j >= src.length || src[j] !== quote) return i + 1;
+    literals.set(i, unescape(src.slice(i + 1, j)));
+    blank(i + 1, j); // keep the quotes: `from "   "` still reads as a specifier
+    return j + 1;
+  };
+  const scanTemplate = (i: number): number => {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === "\\") { j += 2; continue; }
+      if (src[j] === "`") { j++; break; }
+      if (src[j] === "$" && src[j + 1] === "{") { j = scanTemplateExpr(j + 2); continue; }
+      j++;
+    }
+    blank(i, j);
+    return j;
+  };
+  const scanTemplateExpr = (i: number): number => {
+    let depth = 1;
+    let j = i;
+    while (j < src.length && depth > 0) {
+      const c = src[j];
+      if (c === "'" || c === '"') { j = scanString(j); continue; }
+      if (c === "`") { j = scanTemplate(j); continue; }
+      if (c === "/" && src[j + 1] === "/") { while (j < src.length && src[j] !== "\n") j++; continue; }
+      if (c === "/" && src[j + 1] === "*") {
+        const end = src.indexOf("*/", j + 2);
+        j = end === -1 ? src.length : end + 2;
+        continue;
+      }
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+      j++;
+    }
+    return j;
+  };
+  const scanRegex = (i: number): number => {
+    let j = i + 1;
+    let inClass = false;
+    while (j < src.length && src[j] !== "\n") {
+      const c = src[j];
+      if (c === "\\") { j += 2; continue; }
+      if (c === "<") return -1; // JSX closing tag, not a regex (see above)
+      if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      else if (c === "/" && !inClass) {
+        blank(i + 1, j);
+        j++;
+        while (j < src.length && /[a-z]/i.test(src[j])) j++; // flags
+        return j;
+      }
+      j++;
+    }
+    return -1;
+  };
+  const REGEX_AFTER_KEYWORD = new Set([
+    "return", "typeof", "case", "delete", "void", "in", "of", "new",
+    "yield", "await", "do", "else", "instanceof", "throw",
+  ]);
+  let i = 0;
+  if (src.startsWith("#!")) { // hashbang: not code
+    while (i < src.length && src[i] !== "\n") i++;
+    blank(0, i);
+  }
+  let prev: string | null = null; // last significant token: char, keyword, or "id"/"num"/"str"
+  while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === "/" && src[i + 1] === "/") {
+      const start = i;
+      while (i < src.length && src[i] !== "\n") i++;
+      blank(start, i);
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      const stop = end === -1 ? src.length : end + 2;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (c === "'" || c === '"') { i = scanString(i); prev = "str"; continue; }
+    if (c === "`") { i = scanTemplate(i); prev = "str"; continue; }
+    if (c === "/") {
+      const regexAllowed = prev === null || REGEX_AFTER_KEYWORD.has(prev) ||
+        "(,=:[!&|?{};+-*%<>^~".includes(prev);
+      const end = regexAllowed ? scanRegex(i) : -1;
+      if (end !== -1) { i = end; prev = "str"; continue; }
+      prev = "/"; i++; continue; // division
+    }
+    if (/[$_\p{L}]/u.test(c)) {
+      let j = i + 1;
+      while (j < src.length && /[$_\p{L}\p{N}\u200c\u200d]/u.test(src[j])) j++;
+      const word = src.slice(i, j);
+      prev = REGEX_AFTER_KEYWORD.has(word) ? word : "id";
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i + 1;
+      while (j < src.length && /[0-9a-fA-FxXoObBeE._]/.test(src[j])) j++;
+      prev = "num"; i = j; continue;
+    }
+    prev = c;
+    i++;
+  }
+  return { masked: out.join(""), literals };
+}
+
+/** Index of the bracket matching `text[open]`, or -1. Strings are masked. */
+function matchingBracket(text: string, open: number): number {
+  const pairs: Record<string, string> = { "{": "}", "[": "]", "(": ")" };
+  const close = pairs[text[open]];
+  if (!close) return -1;
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === text[open]) depth++;
+    else if (text[i] === close && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Split on commas at bracket depth 0. Returns [text, offset] pairs. */
+function splitTopLevel(text: string): Array<[string, number]> {
+  const parts: Array<[string, number]> = [];
+  let depth = 0;
+  let last = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "{" || c === "[" || c === "(") depth++;
+    else if (c === "}" || c === "]" || c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push([text.slice(last, i), last]);
+      last = i + 1;
+    }
+  }
+  parts.push([text.slice(last), last]);
+  return parts;
+}
+
+/** First `=` or `:` at bracket depth 0, as [index, char] (index -1: none). */
+function topLevelAssignOrColon(text: string): [number, string] {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "{" || c === "[" || c === "(") depth++;
+    else if (c === "}" || c === "]" || c === ")") depth--;
+    else if (depth === 0 && (c === "=" || c === ":")) {
+      if (c === "=" && text[i + 1] === ">") { i++; continue; } // arrow, not a default
+      return [i, c];
+    }
+  }
+  return [-1, ""];
+}
+
+/** Binding names introduced by a destructuring pattern (`{a, b: c = 1}`, `[d, ...e]`). */
+function patternNames(pattern: string, out: Set<string>): void {
+  const text = pattern.trim();
+  if (ID_RE.test(text)) { out.add(text); return; }
+  const open = text[0];
+  if (open !== "{" && open !== "[") return;
+  const close = matchingBracket(text, 0);
+  const inner = text.slice(1, close === -1 ? undefined : close);
+  for (const [rawEntry] of splitTopLevel(inner)) {
+    let entry = rawEntry.trim();
+    if (!entry) continue;
+    if (entry.startsWith("...")) entry = entry.slice(3).trim();
+    const [at, kind] = topLevelAssignOrColon(entry);
+    if (open === "{" && kind === ":") {
+      // `key: pattern` (key may be a string/computed — the binding is the pattern)
+      patternNames(stripDefault(entry.slice(at + 1)), out);
+    } else {
+      patternNames(stripDefault(entry), out);
+    }
+  }
+}
+function stripDefault(entry: string): string {
+  const [at, kind] = topLevelAssignOrColon(entry.trim());
+  return (kind === "=" ? entry.trim().slice(0, at) : entry).trim();
+}
+
+/** Top-level keys of an object literal at `text[open] === "{"` (CJS exports). */
+function objectKeys(
+  text: string, open: number, literals: Map<number, string>,
+  out: Set<string>,
+): boolean /* fully enumerable */ {
+  const close = matchingBracket(text, open);
+  if (close === -1) return false;
+  let enumerable = true;
+  for (const [rawEntry, offset] of splitTopLevel(text.slice(open + 1, close))) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    const entryAt = open + 1 + offset + (rawEntry.length - rawEntry.trimStart().length);
+    if (entry.startsWith("...") || entry.startsWith("[")) { enumerable = false; continue; }
+    const quote = entry[0];
+    if (quote === "'" || quote === '"') {
+      const name = literals.get(entryAt);
+      if (name !== undefined) out.add(name); else enumerable = false;
+      continue;
+    }
+    const m = entry.match(new RegExp(
+      `^(?:get\\s+|set\\s+|async\\s+)?\\*?\\s*(${ID_SRC})\\s*(?::|=|\\(|$|\\?)`, "u"));
+    if (m) out.add(m[1]);
+    else if (!/^[0-9]/.test(entry)) enumerable = false;
+  }
+  return enumerable;
+}
+
+/**
+ * Statically visible exports of one JS/TS module's source. See
+ * `ModuleExports` for what is deliberately left unverifiable.
+ */
+export function extractExports(content: string): ModuleExports {
+  const { masked, literals } = maskJsSource(normalizeContent(content));
+  const names = new Set<string>();
+  const starFrom: string[] = [];
+  let hasDefault = false;
+  let unverifiable = false;
+  const literalName = (entry: string, entryAt: number): string | null => {
+    const quoteAt = entry.search(/['"]/);
+    if (quoteAt === -1) return null;
+    return literals.get(entryAt + quoteAt) ?? null;
+  };
+
+  for (const m of masked.matchAll(/\bexport\b/g)) {
+    const at = m.index;
+    const before = at > 0 ? masked[at - 1] : "";
+    if (before === "." || /[$\w]/.test(before)) continue; // `a.export`, not a statement
+    const rest = masked.slice(at + "export".length);
+    let mm: RegExpMatchArray | null;
+    if (/^\s+default\b/.test(rest)) { hasDefault = true; continue; }
+    if (/^\s*=(?!=)/.test(rest)) { hasDefault = true; unverifiable = true; continue; } // export = foo
+    if (/^\s+as\s+namespace\b/.test(rest)) continue; // UMD global, not a module export
+    if ((mm = rest.match(/^\s+(?:type\s+)?\{/))) {
+      const open = at + "export".length + mm[0].length - 1;
+      const close = matchingBracket(masked, open);
+      if (close === -1) { unverifiable = true; continue; }
+      for (const [rawEntry, offset] of splitTopLevel(masked.slice(open + 1, close))) {
+        const entry = rawEntry.trim();
+        if (!entry) continue;
+        const entryAt = open + 1 + offset + (rawEntry.length - rawEntry.trimStart().length);
+        // `foo`, `foo as bar`, `type Foo as Bar`, `"str" as bar`, `foo as "str"`, `foo as default`
+        const body = entry.replace(/^type\s+(?=[^:])/, "");
+        const asAt = body.search(/\s+as\s+/);
+        const exported = (asAt === -1 ? body : body.slice(asAt).replace(/^\s+as\s+/, "")).trim();
+        if (exported === "default") { hasDefault = true; continue; }
+        if (ID_RE.test(exported)) { names.add(exported); continue; }
+        const name = literalName(exported, entryAt + (entry.length - body.length) +
+          (asAt === -1 ? 0 : body.length - exported.length));
+        if (name !== null) names.add(name);
+        else unverifiable = true;
+      }
+      continue;
+    }
+    if ((mm = rest.match(new RegExp(`^\\s*\\*\\s+as\\s+(${ID_SRC})\\s+from\\b`, "u")))) {
+      names.add(mm[1]);
+      continue;
+    }
+    if ((mm = rest.match(/^\s*\*\s+from\s*(['"])/))) {
+      const quoteAt = at + "export".length + mm[0].length - 1;
+      const spec = literals.get(quoteAt);
+      if (spec !== undefined) starFrom.push(spec);
+      else unverifiable = true;
+      continue;
+    }
+    if (/^\s*\*/.test(rest)) { unverifiable = true; continue; }
+    // Declarations: export [declare] [abstract] [async] function*/class/
+    // const/let/var/interface/type/enum/namespace ...
+    const decl = rest.match(new RegExp(
+      String.raw`^\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?` +
+      String.raw`(?:(function)\s*\*|(function|class|const\s+enum|enum|interface|namespace|type|const|let|var)(?![\w$]))\s*`, "u"));
+    if (!decl) continue; // `export` as a method/property name, etc.
+    const kind = (decl[1] ?? decl[2]).replace(/\s+/g, " ");
+    let pos = at + "export".length + decl[0].length;
+    if (kind !== "const" && kind !== "let" && kind !== "var") {
+      const name = masked.slice(pos).match(new RegExp(`^(${ID_SRC})`, "u"));
+      if (name) names.add(name[1]);
+      continue;
+    }
+    // Declarator list: `export const a = f(1, 2), { b } = c, d: T = 3;`
+    for (;;) {
+      while (pos < masked.length && /\s/.test(masked[pos])) pos++;
+      if (masked[pos] === "{" || masked[pos] === "[") {
+        const close = matchingBracket(masked, pos);
+        if (close === -1) { unverifiable = true; break; }
+        patternNames(masked.slice(pos, close + 1), names);
+        pos = close + 1;
+      } else {
+        const name = masked.slice(pos).match(new RegExp(`^(${ID_SRC})`, "u"));
+        if (!name) break;
+        names.add(name[1]);
+        pos += name[1].length;
+      }
+      // Skip the type annotation / initializer to the next top-level
+      // comma (another declarator) or the end of the statement. A
+      // comma whose next token cannot start a declarator (generic
+      // argument lists `f<Foo, Bar>()`, etc.) is part of the
+      // initializer, not a declarator separator.
+      let depth = 0;
+      let nextDeclarator = false;
+      while (pos < masked.length) {
+        const c = masked[pos];
+        if (c === "{" || c === "[" || c === "(") depth++;
+        else if (c === "}" || c === "]" || c === ")") {
+          if (depth === 0) break;
+          depth--;
+        } else if (depth === 0 && c === ";") { pos++; break; }
+        else if (depth === 0 && c === ",") {
+          const after = masked.slice(pos + 1);
+          const cand = after.match(new RegExp(String.raw`^\s*(${ID_SRC}|\{|\[)`, "u"));
+          const valid = cand !== null && (cand[1] === "{" || cand[1] === "[" ||
+            /^\s*(?::|=|;|,|\n|$)/.test(after.slice(cand[0].length)));
+          if (valid) { pos++; nextDeclarator = true; break; }
+        } else if (depth === 0 && c === "\n") {
+          // ASI: a fresh statement on the next line ends the declaration.
+          const nextLine = masked.slice(pos + 1).match(/^[^\S\n]*(\S[^\n]*)/);
+          if (nextLine && /^(export|import|const|let|var|function|class)\b/.test(nextLine[1]))
+            break;
+        }
+        pos++;
+      }
+      if (!nextDeclarator) break;
+    }
+  }
+
+  // CommonJS shapes (also what TS compiles `export =` / re-exports to).
+  for (const m of masked.matchAll(/\bmodule\s*\.\s*exports\s*=(?!=)\s*/g)) {
+    hasDefault = true;
+    const pos = m.index + m[0].length;
+    if (masked[pos] === "{") {
+      if (!objectKeys(masked, pos, literals, names)) unverifiable = true;
+    } else unverifiable = true; // module.exports = someValue: names unknowable
+  }
+  for (const m of masked.matchAll(
+    new RegExp(String.raw`(?<![\w$.])exports\s*\.\s*(${ID_SRC})\s*=(?!=)`, "gu")))
+    names.add(m[1]);
+  for (const m of masked.matchAll(
+    new RegExp(String.raw`\bmodule\s*\.\s*exports\s*\.\s*(${ID_SRC})\s*=(?!=)`, "gu")))
+    names.add(m[1]);
+  for (const m of masked.matchAll(
+    /\b(?:module\s*\.\s*)?exports\s*\[\s*(['"])/g)) {
+    const name = literals.get(m.index + m[0].length - 1);
+    if (name !== undefined) names.add(name);
+    else unverifiable = true;
+  }
+  for (const m of masked.matchAll(
+    /\bObject\s*\.\s*defineProperty\s*\(\s*(?:module\s*\.\s*)?exports\s*,\s*(['"])/g)) {
+    const name = literals.get(m.index + m[0].length - 1);
+    if (name !== undefined) names.add(name);
+    else unverifiable = true;
+  }
+  for (const m of masked.matchAll(
+    /\bObject\s*\.\s*assign\s*\(\s*(?:module\s*\.\s*)?exports\s*,\s*/g)) {
+    const pos = m.index + m[0].length;
+    if (masked[pos] === "{") {
+      if (!objectKeys(masked, pos, literals, names)) unverifiable = true;
+    } else unverifiable = true;
+  }
+  for (const m of masked.matchAll(/\b__exportStar\s*\(\s*require\s*\(\s*(['"])/g)) {
+    const spec = literals.get(m.index + m[0].length - 1);
+    if (spec !== undefined) starFrom.push(spec);
+    else unverifiable = true;
+  }
+  return { names, hasDefault, starFrom, unverifiable };
 }
 
 // ---------------------------------------------------------------- packages
@@ -1161,6 +1678,10 @@ function relativePosix(fromDir: string, target: string): string {
 
 const DEFAULT_SEVERITY: Record<RuleId, Severity> = {
   "dead-link": "error", "missing-script": "error", "missing-path": "warn",
+  // A `path#symbol` reference is opt-in and unambiguous — nobody writes
+  // one by accident — so a vanished export is an error like a dead link.
+  // Anything the static scan cannot decide is never flagged at all.
+  "missing-symbol": "error",
   "unreadable-file": "error",
   // Structural/budget rules are warnings by default: they are objective
   // facts (bytes, shadowing, verbatim duplication, opposite directives),
@@ -1509,6 +2030,177 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
     }
     return null;
   };
+  // ------------------------------------------------ symbol checks
+  // `path#symbol`: the file must still export the symbol. Resolution
+  // mirrors the path rules — exact (rule-file dir, then root) first,
+  // then module variants (extensionless, directory index, compiled
+  // `.js` -> `.ts`), then, for code-span paths only, the exists-
+  // somewhere suffix index. Links stay strict. When several files
+  // could be meant, the symbol only has to exist in one of them; it is
+  // flagged only when every candidate definitively lacks it and none
+  // is unverifiable (`export *` to a package, dynamic CJS, ...).
+  const MODULE_EXTS = [".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".cjs", ".cts"];
+  /** Candidate file paths for a module reference, as written first. */
+  const moduleVariants = (p: string): string[] => {
+    if (JS_MODULE_EXT_RE.test(p)) {
+      const variants = [p];
+      if (/\.(?:js|mjs|cjs)$/i.test(p))
+        for (const ext of [".ts", ".tsx", ".mts"])
+          variants.push(p.replace(/\.(?:js|mjs|cjs)$/i, ext));
+      return variants;
+    }
+    if (/\.[A-Za-z0-9]+$/.test(p)) return [p]; // .py/.json/...: unsupported, exact only
+    return [p, ...MODULE_EXTS.map((e) => p + e),
+      ...MODULE_EXTS.map((e) => `${p}/index${e}`)];
+  };
+  const isFile = (p: string): boolean => {
+    try { return statSync(p).isFile(); } catch { return false; }
+  };
+  /** Existing file for an absolute candidate, honouring NFD storage. */
+  const existingFile = (p: string): string | null =>
+    isFile(p) ? p : isFile(p.normalize("NFD")) ? p.normalize("NFD") : null;
+
+  const exportsCache = new Map<string, ModuleExports | null>();
+  const readExports = (abs: string): ModuleExports | null => {
+    if (!exportsCache.has(abs)) {
+      try { exportsCache.set(abs, extractExports(readFileSync(abs, "utf8"))); }
+      catch { exportsCache.set(abs, null); } // unreadable: unverifiable, never flag
+    }
+    return exportsCache.get(abs)!;
+  };
+  interface ResolvedExports { names: Set<string>; hasDefault: boolean; unverifiable: boolean }
+  /** Exports of a file with relative `export * from` chains followed. */
+  const resolvedExports = (abs: string, visited: Set<string>): ResolvedExports => {
+    const parsed = readExports(abs);
+    if (!parsed) return { names: new Set(), hasDefault: false, unverifiable: true };
+    const out: ResolvedExports = {
+      names: new Set(parsed.names), hasDefault: parsed.hasDefault,
+      unverifiable: parsed.unverifiable,
+    };
+    for (const spec of parsed.starFrom) {
+      if (!spec.startsWith("./") && !spec.startsWith("../")) {
+        out.unverifiable = true; // package re-export: cannot enumerate offline
+        continue;
+      }
+      const base = resolve(dirname(abs), spec);
+      const target = moduleVariants(base).map(existingFile).find((f) => f !== null);
+      if (!target || !(target.startsWith(root + sep))) {
+        out.unverifiable = true; // broken/external re-export is not this rule's drift
+        continue;
+      }
+      if (visited.has(target)) continue; // re-export cycle
+      const sub = resolvedExports(target, new Set([...visited, target]));
+      for (const n of sub.names) out.names.add(n);
+      out.unverifiable ||= sub.unverifiable;
+      // `export *` never re-exports the default: sub.hasDefault ignored.
+    }
+    return out;
+  };
+
+  /** Unique closest export name (edit distance), or null when not obvious. */
+  const similarExport = (symbol: string, names: Set<string>): string | null => {
+    const distance = (a: string, b: string): number => {
+      let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i];
+        for (let j = 1; j <= b.length; j++)
+          cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1,
+            prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+      return prev[b.length];
+    };
+    let best: string | null = null;
+    let bestDist = Infinity;
+    let tied = false;
+    for (const name of names) {
+      const d = name.toLowerCase() === symbol.toLowerCase()
+        ? 0 : distance(symbol, name);
+      if (d < bestDist) { best = name; bestDist = d; tied = false; }
+      else if (d === bestDist) tied = true;
+    }
+    const threshold = Math.max(1, Math.floor(symbol.length / 3));
+    return best !== null && !tied && bestDist <= threshold ? best : null;
+  };
+
+  /**
+   * Emit `missing-symbol` when none of `files` (absolute paths) exports
+   * the referenced symbol and the answer is decidable. `written` is the
+   * path as referenced; the message names the resolved file when there
+   * is exactly one.
+   */
+  const checkSymbol = (
+    rel: string, ref: Reference, written: string, files: string[],
+  ): void => {
+    const sev = severityFor("missing-symbol");
+    if (sev === "off" || !ref.symbol || !files.length) return;
+    const fullRef = `${written}#${ref.symbol}`;
+    const unsupported = files.every((f) => !JS_MODULE_EXT_RE.test(f)) &&
+      /\.[A-Za-z0-9]+$/.test(written) && !JS_MODULE_EXT_RE.test(written);
+    if (unsupported) {
+      diagnostics.push({ file: rel, line: ref.line, rule: "missing-symbol",
+        severity: sev, symbol: ref.symbol, reference: fullRef,
+        message: `Symbol reference "${fullRef}" cannot be verified: only JS/TS files ` +
+          `(.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs, or extensionless) support symbol checks` });
+      return;
+    }
+    const results = files.map((f) => resolvedExports(f, new Set([f])));
+    const found = ref.symbol === "default"
+      ? results.some((r) => r.hasDefault)
+      : results.some((r) => r.names.has(ref.symbol!));
+    if (found) return;
+    // `#default` is decidable even with `export *` (never re-exported);
+    // a named symbol behind an unverifiable export set may still exist.
+    if (ref.symbol !== "default" && results.some((r) => r.unverifiable)) return;
+    if (ref.symbol === "default" && files.some((f) => readExports(f) === null))
+      return; // an unreadable candidate might hold the default export
+    const allNames = new Set<string>();
+    for (const r of results) for (const n of r.names) allNames.add(n);
+    if (results.some((r) => r.hasDefault)) allNames.add("default");
+    const similar = similarExport(ref.symbol, allNames);
+    const where = files.length === 1
+      ? `"${relative(root, files[0]).split(sep).join("/")}"`
+      : `any of the ${files.length} files matching "${written}"`;
+    diagnostics.push({ file: rel, line: ref.line, rule: "missing-symbol",
+      severity: sev, symbol: ref.symbol, reference: fullRef,
+      message: `Symbol "${ref.symbol}" is not exported by ${where}` +
+        (similar ? ` — did you mean "${similar}"?` : "") });
+  };
+
+  /**
+   * Files a symbol reference could mean via the exists-somewhere suffix
+   * index (code-span paths only). Empty when the index is truncated or
+   * the match is a directory without an index module: unverifiable.
+   */
+  const suffixCache = new Map<string, string[]>();
+  const suffixSymbolFiles = (clean: string): string[] => {
+    const cached = suffixCache.get(clean);
+    if (cached) return cached;
+    const files = suffixSymbolFilesUncached(clean);
+    suffixCache.set(clean, files);
+    return files;
+  };
+  const suffixSymbolFilesUncached = (clean: string): string[] => {
+    const index = getPathIndex();
+    if (index.truncated) return [];
+    const wantFixture = clean.split("/").some((s) => FIXTURE_SEGMENTS.has(s));
+    const variants = moduleVariants(clean);
+    const out = new Set<string>();
+    for (const p of index.paths) {
+      if (!wantFixture && p.split("/").some((s) => FIXTURE_SEGMENTS.has(s))) continue;
+      if (!variants.some((v) => p === v || p.endsWith(`/${v}`))) continue;
+      const abs = join(root, p);
+      const file = existingFile(abs);
+      if (file) { out.add(file); continue; }
+      // A matched directory means its index module, if it has one.
+      for (const ext of MODULE_EXTS) {
+        const idx = existingFile(join(abs, `index${ext}`));
+        if (idx) { out.add(idx); break; }
+      }
+    }
+    return [...out].sort();
+  };
+
   const ownSlug = ownRepoSlug(root, rootPkg);
   const ruleContents: RuleContent[] = [];
 
@@ -1546,15 +2238,48 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
                 : `Script "${ref.value}" is not defined in the relevant package.json`,
             reference: ref.value });
       } else {
-        if (matchesAny(config.ignorePaths, ref.value)) continue;
-        if (ownSlug && ref.value === ownSlug) continue; // `vercel/next.js` naming this repo
+        const fullRef = ref.symbol ? `${ref.value}#${ref.symbol}` : ref.value;
+        if (ref.symbol && ignoredRef(fullRef)) continue;
+        if (matchesAny(config.ignorePaths, ref.value) ||
+            (ref.symbol && matchesAny(config.ignorePaths, fullRef))) continue;
+        if (ownSlug && ref.value === ownSlug && !ref.symbol) continue; // `vercel/next.js` naming this repo
         const rule: RuleId = ref.kind === "link" ? "dead-link" : "missing-path";
         const sev = severityFor(rule);
-        if (sev === "off") continue;
+        if (sev === "off" && !ref.symbol) continue;
         const candidates = [resolve(dirname(file), ref.value), resolve(root, ref.value)];
         // Same path in NFD form: the file may be stored decomposed even
         // though the (NFC-normalised) reference is composed.
-        if (candidates.some((c) => existsSync(c) || existsSync(c.normalize("NFD")))) continue;
+        const exactExists = candidates.some(
+          (c) => existsSync(c) || existsSync(c.normalize("NFD")));
+        if (exactExists) {
+          if (ref.symbol) {
+            // A reference escaping the root names a sibling checkout,
+            // not this repo's contract: its exports are not checked.
+            const inside = candidates.filter(
+              (c) => c === root || c.startsWith(root + sep));
+            // Exact-as-written at either location beats a variant at
+            // the other; variants then cover directory index modules.
+            // A directory with no index module is unverifiable.
+            const files = inside.map(existingFile).filter((f): f is string => f !== null);
+            const chosen = files[0] ?? inside
+              .flatMap((c) => moduleVariants(c).slice(1).map(existingFile))
+              .find((f) => f !== null);
+            if (chosen) checkSymbol(rel, ref, ref.value, [chosen]);
+          }
+          continue;
+        }
+        if (ref.symbol) {
+          // Module variants at the exact locations: extensionless and
+          // directory-index references, compiled `.js` citing `.ts`.
+          const variantFiles = candidates
+            .filter((c) => c === root || c.startsWith(root + sep))
+            .flatMap((c) => moduleVariants(c).slice(1).map(existingFile))
+            .filter((f): f is string => f !== null);
+          if (variantFiles.length) {
+            checkSymbol(rel, ref, ref.value, [variantFiles[0]]);
+            continue;
+          }
+        }
         const clean = ref.value.replace(/\/$/, "").replace(/^(\.\/|\.\.\/)+/, "");
         // References escaping the repo root point at a sibling checkout
         // (`../../../vscode-tools/...`) — not this repo's contract. Unless
@@ -1564,29 +2289,44 @@ export function lintRepo(rootInput: string, options: LintOptions = {}): LintResu
         // missing-path (warn) means "exists nowhere in the repo": references
         // are usually relative to the directory under discussion. dead-link
         // (error) stays strict — Markdown links have defined semantics.
-        if (ref.kind === "path" && existsSomewhere(clean)) continue;
+        if (ref.kind === "path" && existsSomewhere(clean)) {
+          if (ref.symbol && !escapesRoot) {
+            const files = suffixSymbolFiles(clean);
+            if (files.length) checkSymbol(rel, ref, ref.value, files);
+            // No resolvable file (directory, truncated index): the path
+            // exists somewhere, the symbol is unverifiable — no flag.
+          }
+          continue;
+        }
         // Multi-segment slash tokens with no extension whose first segment is
         // not a root entry are prose/imports/refs (input/output, next/link,
-        // origin/main, actions/checkout), not root-relative paths.
+        // origin/main, actions/checkout), not root-relative paths. A symbol
+        // reference is explicit enough to bypass this guard.
         const cleanNoSlash = clean.replace(/\/$/, "");
-        if (!PATH_EXT.test(cleanNoSlash) && cleanNoSlash.includes("/")) {
+        if (!ref.symbol && !PATH_EXT.test(cleanNoSlash) && cleanNoSlash.includes("/")) {
           const first = cleanNoSlash.split("/")[0];
           if (!existsSync(join(root, first))) continue;
         }
+        if (sev === "off") continue; // symbol ref whose path rule is off
         const suggestion = suggestionFor(rel, ref.value);
         diagnostics.push({ file: rel, line: ref.line, rule, severity: sev,
-          message: `Referenced path "${ref.value}" does not exist` + (suggestion
+          message: `Referenced path "${fullRef}" does not exist` + (suggestion
             ? suggestion.source === "git-rename"
-              ? ` — git history shows it moved to "${suggestion.target}" (run with --fix to update)`
+              ? ` — git history shows it moved to "${suggestion.target}"` +
+                // --fix never rewrites symbol references: which symbol the
+                // moved file exports under is a human decision.
+                (ref.symbol ? " (symbol references are never auto-fixed)"
+                  : " (run with --fix to update)")
               : suggestion.source === "moved-file"
                 ? ` — a file with that name exists at "${suggestion.target}" (moved?)`
                 : ` — a same-stem file exists at "${suggestion.target}"`
             : ""),
-          reference: ref.value,
+          reference: fullRef,
+          ...(ref.symbol ? { symbol: ref.symbol } : {}),
           ...(suggestion ? {
             suggestion: suggestion.target,
             suggestionSource: suggestion.source,
-            ...(suggestion.fix && suggestion.fix !== ref.value
+            ...(suggestion.fix && !ref.symbol && suggestion.fix !== ref.value
               ? { fix: suggestion.fix } : {}),
           } : {}) });
       }
@@ -1836,6 +2576,7 @@ const RULE_METADATA: Record<RuleId, { name: string; short: string; help: string 
   "dead-link": { name: "DeadLink", short: "Markdown link target does not exist", help: "Fix the link target or remove the link; relative links are resolved against the rule file and the repo root." },
   "missing-script": { name: "MissingScript", short: "Referenced package script is not defined", help: "Define the script in the relevant package.json or update the rule file to the renamed script." },
   "missing-path": { name: "MissingPath", short: "Referenced path exists nowhere in the repo", help: "Update the path, or suppress with <!-- drift-ignore --> / ignorePaths if it is an example or a file users create." },
+  "missing-symbol": { name: "MissingSymbol", short: "Referenced symbol is not exported by the referenced file", help: "Update the symbol reference (path#symbol) to the renamed export, restore the export, or suppress with <!-- drift-ignore --> / ignoreReferences. Only JS/TS files support symbol checks; --fix never rewrites symbol references." },
   "unreadable-file": { name: "UnreadableFile", short: "Rule file could not be read", help: "Check file permissions and symlink targets." },
   "oversized-instructions": { name: "OversizedInstructions", short: "AGENTS.md chain exceeds the byte budget agents load", help: "Trim the chain, move detail into nested files, or raise project_doc_max_bytes and maxInstructionBytes to match." },
   "token-budget": { name: "TokenBudget", short: "Rule file exceeds the estimated-token budget", help: "Trim the file or raise maxRuleFileTokens if the per-turn cost is deliberate." },
@@ -1875,9 +2616,12 @@ export function formatSarif(result: LintResult, options: { version?: string } = 
           artifactLocation: { uri: d.file },
           region: { startLine: Math.max(1, d.line) },
         } }],
-        ...(d.suggestion ? { properties: {
-          suggestion: d.suggestion, suggestionSource: d.suggestionSource,
-          ...(d.fix ? { fix: d.fix } : {}),
+        ...((d.suggestion || d.symbol) ? { properties: {
+          ...(d.symbol ? { symbol: d.symbol } : {}),
+          ...(d.suggestion ? {
+            suggestion: d.suggestion, suggestionSource: d.suggestionSource,
+            ...(d.fix ? { fix: d.fix } : {}),
+          } : {}),
         } } : {}),
         partialFingerprints: {
           "drift-linter/v1": createHash("sha256")
@@ -2070,7 +2814,9 @@ const normRel = (p: string): string =>
 
 /** Resolve `ref` against the rule file's directory, repo-relative. */
 function refCandidates(file: string, reference: string): string[] {
-  const ref = normRel(reference);
+  // Symbol references (`src/index.ts#foo`) touch when the file changed:
+  // removing/renaming an export is exactly the drift they report.
+  const ref = normRel(reference.split("#")[0]);
   if (!ref || ref.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(ref)) return [];
   const dir = normRel(file).split("/").slice(0, -1);
   const parts = [...dir];

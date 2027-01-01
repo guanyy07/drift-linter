@@ -59,7 +59,10 @@ CONVENTIONS.md,
 Exit codes: 0 = no drift at/above --fail-on (or compile up to date),
 1 = drift found (or compile outputs stale), 2 = usage / config / IO error.
 Suppress one line with <!-- drift-ignore --> or the next line with
-<!-- drift-ignore-next-line -->.`;
+<!-- drift-ignore-next-line -->.
+Symbol references: \`src/index.ts#foo\` in a rule file also checks that
+the file still exports foo (#default for the default export; JS/TS only,
+--fix never rewrites them).`;
 
 class UsageError extends Error {}
 
