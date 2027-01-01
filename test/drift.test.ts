@@ -178,6 +178,46 @@ test("builtin manager commands are not scripts; env prefixes and flags are handl
   assert.deepEqual(lintRepo(root).diagnostics, []);
 });
 
+test("run-less pnpm/yarn builtins and aliases are not scripts", () => {
+  const root = fixture(); // scripts: build, test — none of the names below
+  writeFileSync(join(root, "AGENTS.md"), [
+    "Setup: `pnpm i`, `pnpm rm lodash`, `pnpm up`, `pnpm rebuild` after a Node upgrade.",
+    "Housekeeping: `pnpm prune`, `pnpm dedupe`, `pnpm patch lodash`, `pnpm view react`, `pnpm licenses`.",
+    "Yarn: `yarn dedupe`, `yarn explain lodash`, `yarn constraints`, `yarn rebuild`, `yarn stage`.",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // A run-less name that is neither builtin nor script is still drift.
+  writeFileSync(join(root, "AGENTS.md"), "Run `pnpm gone-script` and `yarn also-gone`.");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => d.reference).sort(),
+    ["also-gone", "gone-script"]);
+});
+
+test("explicit `run` of a builtin-named script is checked like any script", () => {
+  const root = fixture(); // scripts: build, test
+  // `bun build` is the bundler and `npm ci` is a builtin, but the
+  // explicit forms name package.json scripts — a renamed one is drift.
+  writeFileSync(join(root, "AGENTS.md"),
+    "Build: `bun run build`. Test: `bun run test`. CI: `npm run ci`.");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "ci"]]);
+  // Defined builtin-named scripts pass, for every manager.
+  writeFileSync(join(root, "package.json"), JSON.stringify({
+    scripts: { build: "tsc", test: "node --test", ci: "npm test", install: "node setup.js", dedupe: "node dedupe.js" },
+  }));
+  writeFileSync(join(root, "AGENTS.md"),
+    "`bun run build`, `npm run ci`, `pnpm run install`, `yarn run dedupe`.");
+  assert.deepEqual(lintRepo(root).diagnostics, []);
+  // Targeted yarn workspace form keeps the same distinction, and the
+  // root `install` script must not mask the targeted explicit form.
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@acme/web", scripts: { dev: "vite" } }));
+  writeFileSync(join(root, "AGENTS.md"),
+    "`yarn workspace @acme/web install` then `yarn workspace @acme/web run install`.");
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "install"]]);
+});
+
 test("no package.json anywhere: scripts are not flagged (polyglot repo)", () => {
   const root = mkdtempSync(join(tmpdir(), "drift-"));
   writeFileSync(join(root, "AGENTS.md"), "Run `npm run build`.");

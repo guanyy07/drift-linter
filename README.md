@@ -206,9 +206,12 @@ package-level commands are routinely documented in the root rules ("run
 these from within a package directory: `pnpm build:watch`"). A package's
 own rules are never masked by a sibling package. The run-less form
 (`pnpm tsx ...`) may also invoke a dependency binary, so dependency names
-(plus known aliases like `typescript` → `tsc`) resolve it; explicit
-`pnpm run tsx` must be a real script, while `pnpm t` / `npm tst` are
-the documented aliases for the `test` script. Targeted commands
+(plus known aliases like `typescript` → `tsc`) resolve it, and run-less
+manager builtins (`pnpm i`, `pnpm rebuild`, `yarn dedupe`, ...) are not
+scripts at all; explicit `pnpm run tsx` must be a real script — even
+when the name collides with a builtin (`bun run build` is the build
+script, `bun build` is the bundler; `npm run ci` likewise), while
+`pnpm t` / `npm tst` are the documented aliases for the `test` script. Targeted commands
 resolve against exactly the package they target — `cd packages/api && npm run start`,
 `pnpm --filter @acme/web dev`, `pnpm run -F docs test:local` (selector
 flags after `run` count too), `yarn workspace @acme/api start`,

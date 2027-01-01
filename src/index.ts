@@ -400,11 +400,41 @@ export interface Reference {
 }
 
 const MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
-/** Subcommands that are never package.json scripts, per manager (run-less form). */
+/**
+ * Subcommands that are never package.json scripts, per manager — but
+ * only in the run-less form (`pnpm rebuild`, `yarn dedupe`). The
+ * explicit form names a script even when it collides with a builtin:
+ * `bun run build`, `npm run ci` and `pnpm run install` run the
+ * package.json script of that name, so a renamed one is drift.
+ * pnpm/yarn lists cover the documented commands and their aliases
+ * (yarn: classic + berry union — a name that is a builtin in either
+ * generation is never flagged run-less, at the cost of a possible
+ * miss in the other). npm/bun run-less forms are further restricted
+ * to lifecycle scripts below, so their lists only need the names
+ * that could shadow one.
+ */
 const BUILTINS: Record<string, Set<string>> = {
   npm: new Set(["install", "ci", "exec", "dlx", "init", "publish", "add", "remove", "update", "link", "pack", "version", "view", "audit", "cache", "config", "doctor", "explain", "fund", "ls", "list", "outdated", "ping", "prefix", "root", "search", "token", "whoami", "help", "run-script"]),
-  pnpm: new Set(["install", "add", "remove", "update", "dlx", "exec", "create", "init", "publish", "link", "unlink", "store", "fetch", "deploy", "env", "setup", "approve-builds", "ignored-builds", "why", "list", "ls", "outdated", "audit", "root", "bin", "help"]),
-  yarn: new Set(["install", "add", "remove", "up", "upgrade", "dlx", "exec", "create", "init", "publish", "link", "unlink", "node", "config", "cache", "info", "why", "list", "outdated", "audit", "bin", "help", "set", "plugin", "version", "pack", "npm"]),
+  pnpm: new Set([
+    "install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up",
+    "dlx", "exec", "create", "init", "publish", "link", "unlink", "store",
+    "fetch", "deploy", "env", "setup", "approve-builds", "ignored-builds",
+    "why", "list", "ls", "outdated", "audit", "root", "bin", "help",
+    "rebuild", "prune", "dedupe", "patch", "patch-commit", "patch-remove",
+    "import", "licenses", "pack", "view", "info", "show", "whoami",
+    "config", "doctor", "server", "self-update", "login", "logout",
+    "version", "search", "ping", "cat-file", "cat-index", "find-hash",
+  ]),
+  yarn: new Set([
+    "install", "add", "remove", "up", "upgrade", "dlx", "exec", "create",
+    "init", "publish", "link", "unlink", "node", "config", "cache", "info",
+    "why", "list", "outdated", "audit", "bin", "help", "set", "plugin",
+    "version", "pack", "npm",
+    "dedupe", "explain", "constraints", "stage", "rebuild", "patch",
+    "patch-commit", "unplug", "import", "licenses", "autoclean", "check",
+    "global", "login", "logout", "whoami", "owner", "policies", "tag",
+    "team", "upgrade-interactive", "versions", "generate-lock-entry",
+  ]),
   bun: new Set(["install", "add", "remove", "update", "x", "create", "init", "publish", "link", "unlink", "build", "test", "repl", "upgrade", "pm", "help"]),
 };
 /** npm/bun only run these lifecycle scripts without `run`. */
@@ -624,8 +654,11 @@ function parseCommand(segment: string, line: number, cdDir: string | null, allow
   const sub = args[j];
   if (!sub) return [];
   const fanoutTail = args.slice(j + 1).includes("--workspaces");
+  // Builtin names are excluded only run-less: `bun build` is the
+  // bundler, but `bun run build` is the build script (see BUILTINS).
   const mk = (name: string | undefined, runless = false): Reference | null =>
-    name && SCRIPT_NAME.test(name) && !PATH_EXT.test(name) && !BUILTINS[mgr].has(name)
+    name && SCRIPT_NAME.test(name) && !PATH_EXT.test(name) &&
+    !(runless && BUILTINS[mgr].has(name))
       ? { kind: "script", value: name, line, scope: fanoutTail ? { type: "fanout" } : scope, runless }
       : null;
   if (sub === "run" || sub === "run-script") {

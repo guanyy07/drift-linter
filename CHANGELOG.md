@@ -242,6 +242,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Package-manager builtin names are now distinguished by form. The
+  explicit form names a script even when it collides with a builtin —
+  `bun run build`, `bun run test`, `npm run ci`, `pnpm run install`
+  were previously extracted as nothing at all, so renaming those
+  scripts linted clean. Conversely, run-less builtins missing from
+  the table were false `missing-script` errors: pnpm aliases and
+  commands (`pnpm i`, `pnpm rm`, `pnpm up`, `pnpm rebuild`,
+  `pnpm prune`, `pnpm dedupe`, `pnpm patch`, `pnpm view`, ...) and
+  yarn classic/berry commands (`yarn dedupe`, `yarn explain`,
+  `yarn constraints`, `yarn rebuild`, `yarn stage`, ...) now resolve
+  as the builtins they are. Targeted forms keep the distinction
+  (`yarn workspace @acme/web install` is a builtin;
+  `yarn workspace @acme/web run install` is that package's script).
 - Second real-repository corpus round (2027-01-01): 12 repositories
   outside the v1.0.0 tuning set (biome, oxc, prisma, supabase, ruff,
   deno, bun, TypeScript, angular, rails, home-assistant, duckdb; 71
