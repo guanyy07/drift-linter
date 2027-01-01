@@ -5,7 +5,8 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   COMPILE_TARGETS, ConfigError, applyBaseline, applyChangedOnly, applyFixes, buildBaseline,
-  buildInitFiles, compileRules, findRuleFiles, formatGithubAnnotations, formatJunit,
+  buildInitFiles, compileRules, findRuleFiles, formatGithubAnnotations,
+  formatGitlabCodeQuality, formatJunit,
   formatSarif, formatText, lintRepo, loadConfig, normalizeContent,
   parseBaseline, parseGitRenames,
   serializeBaseline, type DriftConfig, type InitFile,
@@ -36,6 +37,10 @@ Lint options:
                           without a SARIF upload; at most 10 per severity
                           (GitHub's per-step display limit), the rest are
                           counted in a trailing ::notice summary
+  --codequality           Print a GitLab Code Quality report (JSON array for
+                          artifacts: reports: codequality; findings in the
+                          merge request widget, tracked by fingerprint).
+                          Run from the repo root so location paths match
   --fail-on error|warn    Exit 1 on warnings too (default: error)
   --config <path>         Config file (default: <repoPath>/.drift-linter.json)
   --baseline <path>       Baseline file (default: <repoPath>/.drift-baseline.json
@@ -97,7 +102,7 @@ interface Parsed {
   flags: Map<string, string | true>;
 }
 const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline", "--since"]);
-const BOOL_FLAGS = new Set(["--json", "--sarif", "--junit", "--github", "--force", "--check", "--dry-run", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--junit", "--github", "--codequality", "--force", "--check", "--dry-run", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -236,7 +241,7 @@ function reportDetectedRuleFiles(root: string): void {
 
 function init(rest: string[], flags: Map<string, string | true>): number {
   const disallowed = [
-    "--compile", "--json", "--sarif", "--junit", "--github", "--fail-on",
+    "--compile", "--json", "--sarif", "--junit", "--github", "--codequality", "--fail-on",
     "--config", "--baseline", "--update-baseline", "--no-baseline",
     "--changed-only", "--since", "--fix", "--check", "--out", "--targets",
   ].filter((f) => flags.has(f));
@@ -436,7 +441,7 @@ function main(): number {
       throw new UsageError(`--fail-on must be "error" or "warn", got "${failOn}"`);
     const root = positional[0] ?? ".";
     if (!existsSync(root)) throw new UsageError(`path does not exist: ${root}`);
-    const formats = ["--json", "--sarif", "--junit", "--github"].filter((f) => flags.has(f));
+    const formats = ["--json", "--sarif", "--junit", "--github", "--codequality"].filter((f) => flags.has(f));
     if (formats.length > 1)
       throw new UsageError(`${formats.join(" and ")} are mutually exclusive`);
     const configPath = flags.get("--config") as string | undefined;
@@ -452,8 +457,8 @@ function main(): number {
     if (flags.has("--fix")) {
       if (flags.has("--update-baseline") || flags.has("--changed-only") ||
           flags.has("--since") || flags.has("--json") || flags.has("--sarif") ||
-          flags.has("--junit") || flags.has("--github"))
-        throw new UsageError("--fix cannot combine with --update-baseline/--changed-only/--since/--json/--sarif/--junit/--github");
+          flags.has("--junit") || flags.has("--github") || flags.has("--codequality"))
+        throw new UsageError("--fix cannot combine with --update-baseline/--changed-only/--since/--json/--sarif/--junit/--github/--codequality");
       const outcome = applyFixes(resolve(root), full);
       for (const f of outcome.applied)
         console.log(`fixed ${f.file}:${f.line}  ${f.from} -> ${f.to}` +
@@ -473,8 +478,8 @@ function main(): number {
     if (flags.has("--update-baseline")) {
       if (flags.has("--changed-only") || flags.has("--since"))
         throw new UsageError("--update-baseline records the full picture; it cannot combine with --changed-only/--since");
-      if (flags.has("--json") || flags.has("--sarif") || flags.has("--junit") || flags.has("--github"))
-        throw new UsageError("--update-baseline cannot combine with --json/--sarif/--junit/--github");
+      if (flags.has("--json") || flags.has("--sarif") || flags.has("--junit") || flags.has("--github") || flags.has("--codequality"))
+        throw new UsageError("--update-baseline cannot combine with --json/--sarif/--junit/--github/--codequality");
       const baseline = buildBaseline(full);
       writeFileSync(baselinePath, serializeBaseline(baseline));
       console.log(
@@ -505,7 +510,9 @@ function main(): number {
       result = outcome.result;
       changedNote = { changedFiles: changed.length, hidden: outcome.hidden.length };
     }
-    if (flags.has("--github")) console.log(formatGithubAnnotations(result));
+    if (flags.has("--codequality"))
+      console.log(JSON.stringify(formatGitlabCodeQuality(result), null, 2));
+    else if (flags.has("--github")) console.log(formatGithubAnnotations(result));
     else if (flags.has("--junit")) console.log(formatJunit(result, { failOn }));
     else if (flags.has("--sarif")) console.log(JSON.stringify(formatSarif(result, { version: VERSION }), null, 2));
     else if (flags.has("--json"))

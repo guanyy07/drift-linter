@@ -34,7 +34,8 @@ format so the copies cannot drift from each other either.
 
 > **Release status:** npm latest is **1.0.0**. This README describes the
 > unreleased **1.1.0** on `main` — symbol checks, the structural/budget
-> rules, SARIF, JUnit XML, GitHub annotations, baseline / changed-only mode,
+> rules, SARIF, JUnit XML, GitHub annotations, GitLab Code Quality,
+> baseline / changed-only mode,
 > `--fix`, `init` scaffolding, and turbo/nx /
 > pnpm-workspace awareness are not in the npm 1.0.0 package yet (the
 > publish is pending npm Trusted Publishing setup; see
@@ -53,6 +54,7 @@ npx drift-linter . --json           # machine-readable diagnostics
 npx drift-linter . --sarif > drift.sarif  # GitHub code scanning
 npx drift-linter . --junit > drift-junit.xml  # GitLab/Jenkins/Azure test reports
 npx drift-linter . --github         # GitHub Actions annotations on the PR diff
+npx drift-linter . --codequality > gl-code-quality-report.json  # GitLab MR widget
 ```
 
 Real output, from the intentionally drifted repo in [`examples/`](./examples).
@@ -475,7 +477,8 @@ Or the bundled composite GitHub Action:
 
 The action builds itself from source at the pinned ref, so it does not
 depend on an npm publish. Its `format` input accepts `text` (default),
-`json`, `sarif`, `junit` and `github`.
+`json`, `sarif`, `junit`, `github` and `codequality` (the last is
+mainly for GitLab CI; the Action accepts it for parity).
 
 ### GitHub Actions annotations (`--github`)
 
@@ -525,7 +528,7 @@ The per-step budget is shared with any other tool annotating in the
 same step, so give drift-linter its own step to get all 10 + 10. It
 composes with the baseline and changed-only / `--since` modes (only
 reported diagnostics are annotated) and is mutually exclusive with
-`--json` / `--sarif` / `--junit`; `--fix` / `--update-baseline` refuse
+`--json` / `--sarif` / `--junit` / `--codequality`; `--fix` / `--update-baseline` refuse
 it like the other machine formats. Library:
 `formatGithubAnnotations(result, { maxPerSeverity })`.
 
@@ -542,7 +545,8 @@ are `<skipped/>` with the full diagnostic in `system-out`, so a CI
 judging by the XML agrees with the exit code instead of turning red
 on warnings the CLI tolerated. It composes with the baseline and
 changed-only modes (only reported diagnostics appear) and is mutually
-exclusive with `--json` / `--sarif` / `--github`. Library: `formatJunit(result,
+exclusive with `--json` / `--sarif` / `--github` / `--codequality`.
+Library: `formatJunit(result,
 { failOn })`.
 
 GitLab (`.gitlab-ci.yml`):
@@ -575,6 +579,63 @@ Azure DevOps: run with `--junit > drift-junit.xml`, then publish with
 redirect still receives the report when drift fails the step (exit 1);
 use `when: always` / `post { always }` / `condition: always()` so the
 report is published on failure too — that is when you need it.
+
+### GitLab Code Quality (`--codequality`)
+
+`--junit` reaches GitLab as a *test* report; `--codequality` prints the
+[Code Quality report](https://docs.gitlab.com/ci/testing/code_quality/)
+GitLab ingests natively, so drift appears in the merge request widget
+and is tracked across pipelines as new vs pre-existing — the GitLab
+counterpart to `--github` annotations. A JSON array, one object per
+diagnostic, with only the fields GitLab processes (`description`,
+`check_name`, `fingerprint`, `severity`, `location.path`,
+`location.lines.begin`):
+
+```json
+[
+  {
+    "description": "Referenced path \"src/removed.ts\" does not exist",
+    "check_name": "drift-linter/missing-path",
+    "fingerprint": "40f2fd0a8a85fde3f5c3e03b7d45edae",
+    "severity": "minor",
+    "location": { "path": "AGENTS.md", "lines": { "begin": 2 } }
+  }
+]
+```
+
+Errors map to `major`, warnings to `minor` — never `critical` /
+`blocker`, so a dead path in a rules file cannot outrank a security
+finding in the same widget — and `--fail-on` never changes the level:
+the exit code alone decides whether the job goes red, as with the
+other formats. A clean run is an empty array (`[]`), which is what
+GitLab expects for no findings. The `fingerprint` is an MD5 of
+file + rule + reference + occurrence count (the baseline identity):
+no line number, no message wording, so moving a paragraph does not
+make GitLab report a known problem as new, while a second copy of
+the same problem still gets its own fingerprint. `check_name` is
+namespaced (`drift-linter/<rule>`) so it cannot collide with another
+tool's check in a combined report, and the rename suggestion — which
+has no field in GitLab's subset — is folded into `description`.
+Run from the repository root so `location.path` matches files in the
+MR diff. It composes with the baseline and changed-only modes (only
+reported diagnostics appear) and is mutually exclusive with `--json`
+/ `--sarif` / `--junit` / `--github`; `--fix` / `--update-baseline`
+refuse it like the other machine formats. Library:
+`formatGitlabCodeQuality(result)`.
+
+```yaml
+drift-linter:
+  script:
+    - npx drift-linter . --codequality > gl-code-quality-report.json
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-code-quality-report.json
+```
+
+`when: always` matters for the same reason as JUnit: the report is
+written even when drift fails the job (exit 1), and that is exactly
+when the MR widget needs it.
 
 ## Validated on real repositories
 
@@ -737,6 +798,7 @@ reads your repo and prints diagnostics. See [SECURITY.md](./SECURITY.md).
 - [x] SARIF output for GitHub code scanning (`--sarif`)
 - [x] JUnit XML output for GitLab/Jenkins/Azure DevOps test reports (`--junit`)
 - [x] GitHub Actions workflow-command annotations for inline PR-diff comments (`--github`)
+- [x] GitLab Code Quality report for merge-request findings (`--codequality`)
 
 ## Contributing
 

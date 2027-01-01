@@ -14,7 +14,7 @@ inputs:
     required: false
     default: "error"
   format:
-    description: "Output format: text, json, sarif, junit or github (GitHub Actions annotations on the PR diff)"
+    description: "Output format: text, json, sarif, junit, github (GitHub Actions annotations on the PR diff) or codequality (GitLab Code Quality JSON; mainly for GitLab CI, accepted here for parity)"
     required: false
     default: "text"
   since:
@@ -44,5 +44,6 @@ runs:
           sarif) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --sarif ;;
           junit) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --junit ;;
           github) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --github ;;
-          *) echo "::error::format must be text, json, sarif, junit or github"; exit 2 ;;
+          codequality) node "${{ github.action_path }}/dist/src/cli.js" "${args[@]}" --codequality ;;
+          *) echo "::error::format must be text, json, sarif, junit, github or codequality"; exit 2 ;;
         esac

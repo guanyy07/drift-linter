@@ -8,6 +8,34 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- GitLab Code Quality output (`--codequality`, printed to stdout like
+  `--json` / `--sarif` / `--junit` / `--github`, mutually exclusive
+  with all four): a JSON array in the Code Climate subset GitLab
+  ingests via `artifacts: reports: codequality`, so drift shows in
+  the merge request widget and is tracked across pipelines as new vs
+  pre-existing — distinct from `--junit`, which GitLab renders as a
+  test report with no per-finding tracking. Only the fields GitLab
+  processes are emitted (`description`, `check_name`, `fingerprint`,
+  `severity`, `location.path`, `location.lines.begin`); the rename
+  suggestion, which has no field of its own, folds into
+  `description`. Errors map to `major`, warnings to `minor` (never
+  `critical`/`blocker`), and `--fail-on` never changes the level —
+  the exit code alone fails the job, as with the other formats. A
+  clean run is `[]`. The fingerprint is an MD5 of file + rule +
+  reference + occurrence count (the baseline identity: no line
+  number, no message wording), so moving a paragraph does not make
+  GitLab report known drift as new while duplicate copies stay
+  distinct; `check_name` is namespaced (`drift-linter/<rule>`) to
+  avoid collisions in combined reports. Untrusted message text is
+  length-capped (suggestion preserved) and lone surrogates/NUL are
+  sanitised; paths are repo-relative with `/` separators and no
+  `./`, and the CLI emits no BOM (the GitLab parser rejects one).
+  Run from the repo root so `location.path` matches the MR diff.
+  Composes with baseline / changed-only / `--since`; refused with
+  `--fix` / `--update-baseline` / `init`. The composite Action's
+  `format` input gains `codequality` for parity. Library:
+  `formatGitlabCodeQuality(result)` and the
+  `GitlabCodeQualityIssue` type.
 - `init` scaffolding subcommand (`drift-linter init [repoPath]
   [--dry-run] [--force]`) to lower the adoption barrier from "tried it
   once" to "CI checks rule files on every PR": writes exactly two

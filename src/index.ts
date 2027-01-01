@@ -2973,6 +2973,95 @@ export function formatGithubAnnotations(
   return lines.join("\n");
 }
 
+/** One issue in a GitLab Code Quality report (the subset GitLab processes). */
+export interface GitlabCodeQualityIssue {
+  description: string;
+  check_name: string;
+  fingerprint: string;
+  severity: "info" | "minor" | "major" | "critical" | "blocker";
+  location: { path: string; lines: { begin: number } };
+}
+
+/**
+ * Replace lone surrogates (which JSON.stringify would emit as `\ud800`
+ * escapes some parsers reject) and NUL with U+FFFD. Other control
+ * characters are left for JSON escaping to handle.
+ */
+function jsonSafeText(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    out += cp === 0 || (cp >= 0xd800 && cp <= 0xdfff) ? "\uFFFD" : ch;
+  }
+  return out;
+}
+
+/**
+ * GitLab Code Quality report (`--codequality`): a JSON array in the
+ * Code Climate subset GitLab ingests via
+ * `artifacts: reports: codequality`, so drift shows in the merge
+ * request widget and the Code Quality report — the GitLab counterpart
+ * to `--github` annotations / SARIF code scanning. This is distinct
+ * from `--junit`, which GitLab renders as a *test* report: Code
+ * Quality findings are tracked per fingerprint across pipelines
+ * (new vs pre-existing in the MR), test cases are not.
+ *
+ * Mapping, deliberately conservative: `error` -> `major`, `warn` ->
+ * `minor` (never `critical`/`blocker` — a dead path in a rules file
+ * must not outrank a security finding in the same widget), and
+ * `--fail-on` never changes the level, exactly as with `--github`;
+ * the exit code alone decides whether the job goes red. A clean run
+ * is an empty array, which is what GitLab expects for "no findings"
+ * (no placeholder issue). `check_name` is namespaced
+ * (`drift-linter/<rule>`) so it cannot collide with another tool's
+ * check in a combined report.
+ *
+ * The fingerprint is an MD5 of file + rule + reference + occurrence
+ * count among identical diagnostics — the baseline/JUnit identity,
+ * with no line number and no message wording, so moving a paragraph
+ * or rewording a diagnostic does not make GitLab report a known
+ * problem as new, while a second copy of the same problem still gets
+ * its own fingerprint. Only the fields GitLab processes are emitted
+ * (it ignores the rest of the Code Climate spec), so the rename
+ * suggestion — which has no field of its own — is folded into
+ * `description`. `location.path` is the diagnostic's repo-relative
+ * path as-is (leading `./` stripped, separators normalised to `/`):
+ * run from the repository root, or GitLab cannot match the path to a
+ * file in the MR diff. The CLI prints this with no BOM, which the
+ * GitLab parser requires.
+ */
+export function formatGitlabCodeQuality(result: LintResult): GitlabCodeQualityIssue[] {
+  const seen = new Map<string, number>();
+  return result.diagnostics.map((d) => {
+    const key = `${d.file}\0${d.rule}\0${d.reference}`;
+    const occurrence = (seen.get(key) ?? 0) + 1;
+    seen.set(key, occurrence);
+    const suggestion = d.suggestion
+      ? d.fix
+        ? ` Renamed to "${d.suggestion}" — run drift-linter --fix to rewrite the reference.`
+        : ` Suggestion: "${d.suggestion}" (${d.suggestionSource ?? "moved-file"}; not auto-fixable).`
+      : "";
+    // Cap the message (untrusted rule-file text) by code point, but
+    // always keep the suggestion: it is the actionable part.
+    const messageChars = Array.from(jsonSafeText(d.message));
+    const message = messageChars.length <= 800
+      ? d.message
+      : `${messageChars.slice(0, 800).join("")}… [truncated]`;
+    return {
+      description: jsonSafeText(message) + jsonSafeText(suggestion),
+      check_name: `drift-linter/${d.rule}`,
+      fingerprint: createHash("md5")
+        .update(`drift-linter/codequality/v1\0${key}\0${occurrence}`)
+        .digest("hex"),
+      severity: d.severity === "error" ? "major" as const : "minor" as const,
+      location: {
+        path: jsonSafeText(d.file.replace(/\\/g, "/").replace(/^\.\//, "")),
+        lines: { begin: Number.isInteger(d.line) && d.line >= 1 ? d.line : 1 },
+      },
+    };
+  });
+}
+
 // ---------------------------------------------------------------- compile
 
 export const COMPILE_TARGETS = [
