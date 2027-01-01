@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   COMPILE_TARGETS, ConfigError, applyBaseline, applyChangedOnly, applyFixes, buildBaseline,
-  compileRules, formatGithubAnnotations, formatJunit, formatSarif, formatText, lintRepo,
+  buildInitFiles, compileRules, findRuleFiles, formatGithubAnnotations, formatJunit,
+  formatSarif, formatText, lintRepo, loadConfig, normalizeContent,
   parseBaseline, parseGitRenames,
-  serializeBaseline,
+  serializeBaseline, type DriftConfig, type InitFile,
 } from "./index.js";
 
 // Single source of truth: package.json (a hardcoded copy would itself drift).
@@ -17,6 +18,10 @@ const HELP = `drift-linter ${VERSION} — Stop your AGENTS.md from lying to your
 
 Usage:
   drift-linter [repoPath] [options]        Lint rule files (default repoPath: .)
+  drift-linter init [repoPath] [options]   Scaffold .drift-linter.json and a
+                                           GitHub Actions workflow (default
+                                           repoPath: .); never overwrites a
+                                           differing file without --force
   drift-linter --compile <source.md> [options]
                                            Compile one source file to every agent format
 
@@ -49,6 +54,16 @@ Lint options:
                           "moved?" suggestions are never auto-applied),
                           then re-lint and report what remains
 
+Init options:
+  --dry-run               Print the files init would write (paths and full
+                          contents) and write nothing. Existing files that
+                          differ are reported as conflicts but do not fail
+                          the preview; a real run refuses them (exit 2)
+  --force                 Overwrite existing files that differ. Without it,
+                          init writes nothing at all when any target file
+                          exists with different content (exit 2); files
+                          already identical are reported unchanged
+
 Compile options:
   --out <dir>             Output directory (default: .)
   --targets <list>        Comma-separated subset of: ${COMPILE_TARGETS.join(", ")}
@@ -66,8 +81,9 @@ CLAUDE.local.md, GEMINI.md, CONVENTIONS.md,
 .continue/rules/*.md, .claude/rules/*.md, .cursorrules, .windsurfrules,
 .clinerules, .clinerules/*.md (plus config ruleFiles).
 
-Exit codes: 0 = no drift at/above --fail-on (or compile up to date),
-1 = drift found (or compile outputs stale), 2 = usage / config / IO error.
+Exit codes: 0 = no drift at/above --fail-on (or compile up to date, or
+init written/previewed), 1 = drift found (or compile outputs stale),
+2 = usage / config / IO error (or init refusing to overwrite).
 Suppress one line with <!-- drift-ignore --> or the next line with
 <!-- drift-ignore-next-line -->.
 Symbol references: \`src/index.ts#foo\` in a rule file also checks that
@@ -81,7 +97,7 @@ interface Parsed {
   flags: Map<string, string | true>;
 }
 const VALUE_FLAGS = new Set(["--fail-on", "--config", "--compile", "--out", "--targets", "--baseline", "--since"]);
-const BOOL_FLAGS = new Set(["--json", "--sarif", "--junit", "--github", "--force", "--check", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
+const BOOL_FLAGS = new Set(["--json", "--sarif", "--junit", "--github", "--force", "--check", "--dry-run", "--update-baseline", "--no-baseline", "--changed-only", "--fix", "--help", "-h", "--version", "-v"]);
 
 function parseArgs(args: string[]): Parsed {
   const positional: string[] = [];
@@ -146,6 +162,158 @@ function compile(flags: Map<string, string | true>): number {
     for (const p of conflicts) console.error(`  ${p}`);
     return 2;
   }
+  return 0;
+}
+
+type InitStatus = "missing" | "identical" | "conflict" | "blocked";
+interface InitEntry {
+  file: InitFile;
+  abs: string;
+  /** Path as addressed by the user: join(repoPathArg, repo-relative path). */
+  display: string;
+  status: InitStatus;
+  /** Why writing is impossible even with --force (status "blocked"). */
+  reason?: string;
+}
+
+/**
+ * Classify every scaffold target before anything is written, so init is
+ * all-or-nothing: a conflict or blocker anywhere means zero writes.
+ * Content comparison ignores BOM/CRLF (a Windows checkout of the
+ * scaffold is still the scaffold), matching compile's --check spirit.
+ */
+function planInit(root: string, rootArg: string): InitEntry[] {
+  return buildInitFiles().map((file) => {
+    const abs = join(root, file.path);
+    const display = join(rootArg, file.path);
+    const entry: InitEntry = { file, abs, display, status: "missing" };
+    const segments = file.path.split("/").slice(0, -1);
+    for (let i = 0; i < segments.length; i++) {
+      const ancestor = join(root, ...segments.slice(0, i + 1));
+      if (!existsSync(ancestor)) break;
+      if (!statSync(ancestor).isDirectory()) {
+        entry.status = "blocked";
+        entry.reason = `${join(rootArg, ...segments.slice(0, i + 1))} exists and is not a directory`;
+        return entry;
+      }
+    }
+    if (!existsSync(abs)) return entry;
+    if (statSync(abs).isDirectory()) {
+      entry.status = "blocked";
+      entry.reason = "path is a directory";
+      return entry;
+    }
+    let existing: string;
+    try { existing = readFileSync(abs, "utf8"); }
+    catch (e) {
+      entry.status = "blocked";
+      entry.reason = `cannot read existing file: ${(e as Error).message}`;
+      return entry;
+    }
+    entry.status = normalizeContent(existing) === file.content ? "identical" : "conflict";
+    return entry;
+  });
+}
+
+/** Tell the user what the scaffold will actually check once committed. */
+function reportDetectedRuleFiles(root: string): void {
+  // An existing (possibly invalid) config must not block init — it may
+  // be exactly what --force is about to replace. Fall back to defaults.
+  let config: DriftConfig = {};
+  try { config = loadConfig(root); } catch { /* detection only */ }
+  const files = findRuleFiles(root, config)
+    .map((f) => relative(root, f).split(sep).join("/"));
+  if (!files.length) {
+    console.log("no rule files detected yet — add AGENTS.md (or CLAUDE.md, GEMINI.md, " +
+      ".cursor/rules/*.mdc, ...) and drift-linter will check it; " +
+      "until then the workflow passes with nothing to lint");
+    return;
+  }
+  console.log(`detected ${files.length} rule file(s) drift-linter will check:`);
+  for (const f of files.slice(0, 20)) console.log(`  ${f}`);
+  if (files.length > 20) console.log(`  … and ${files.length - 20} more`);
+}
+
+function init(rest: string[], flags: Map<string, string | true>): number {
+  const disallowed = [
+    "--compile", "--json", "--sarif", "--junit", "--github", "--fail-on",
+    "--config", "--baseline", "--update-baseline", "--no-baseline",
+    "--changed-only", "--since", "--fix", "--check", "--out", "--targets",
+  ].filter((f) => flags.has(f));
+  if (disallowed.length)
+    throw new UsageError(
+      `init cannot combine with ${disallowed.join(", ")} ` +
+      "(lint/compile options; init takes only [repoPath], --dry-run and --force)");
+  if (rest.length > 1) throw new UsageError(`unexpected argument: ${rest[1]}`);
+  const rootArg = rest[0] ?? ".";
+  const root = resolve(rootArg);
+  let rootStat;
+  try { rootStat = statSync(root); }
+  catch { throw new UsageError(`path does not exist: ${rootArg}`); }
+  if (!rootStat.isDirectory())
+    throw new UsageError(`init target is not a directory: ${rootArg}`);
+  const dryRun = flags.has("--dry-run");
+  const force = flags.has("--force");
+  const plan = planInit(root, rootArg);
+  const blocked = plan.filter((e) => e.status === "blocked");
+  const conflicts = plan.filter((e) => e.status === "conflict");
+
+  if (dryRun) {
+    // A preview, not a check: conflicts/blockers are reported in the
+    // preview but never fail it — inspecting must not be punished.
+    // A real run refuses both (exit 2, nothing written).
+    console.log(`drift-linter init --dry-run: nothing written; ${plan.length} file(s) under ${rootArg}:`);
+    for (const e of plan) {
+      const label =
+        e.status === "missing" ? "would write"
+        : e.status === "identical" ? "unchanged (already identical)"
+        : e.status === "conflict"
+          ? force ? "would overwrite (--force)"
+                  : "conflict: exists with different content; a real run would refuse without --force"
+          : `blocked: ${e.reason}; a real run would fail`;
+      console.log(`--- ${e.display} (${label}) ---`);
+      process.stdout.write(e.file.content);
+      console.log("");
+    }
+    reportDetectedRuleFiles(root);
+    console.log("re-run without --dry-run to write these files");
+    return 0;
+  }
+  if (blocked.length) {
+    console.error(`drift-linter: init cannot write ${blocked.length} file(s); nothing was written:`);
+    for (const e of blocked) console.error(`  ${e.display}: ${e.reason}`);
+    return 2;
+  }
+  if (conflicts.length && !force) {
+    console.error(
+      `drift-linter: refusing to overwrite ${conflicts.length} existing file(s) ` +
+      "that differ (use --force); nothing was written:");
+    for (const e of conflicts) console.error(`  ${e.display}`);
+    return 2;
+  }
+  // Every target checked above; only now write.
+  let wrote = 0;
+  for (const e of plan) {
+    if (e.status === "identical") { console.log(`unchanged ${e.display}`); continue; }
+    try {
+      mkdirSync(dirname(e.abs), { recursive: true });
+      writeFileSync(e.abs, e.file.content);
+    } catch (err) {
+      throw new UsageError(`cannot write ${e.display}: ${(err as Error).message}`);
+    }
+    console.log(`wrote ${e.display}`);
+    wrote++;
+  }
+  reportDetectedRuleFiles(root);
+  console.log(wrote
+    ? "next: commit the new file(s) — the workflow lints rule files on push and pull requests"
+    : "drift-linter is already set up here");
+  // The generated config cannot carry comments (JSON + unknown keys are
+  // errors), so point at the documented key list here instead.
+  console.log(
+    "config keys: ignorePaths, ignoreReferences, ignoreScripts, exclude, ruleFiles, " +
+    "severity, maxInstructionBytes, maxRuleFileTokens — documented at " +
+    "https://github.com/guanyy07/drift-linter#configuration");
   return 0;
 }
 
@@ -248,12 +416,20 @@ function main(): number {
   if (flags.has("--help") || flags.has("-h")) { console.log(HELP); return 0; }
   if (flags.has("--version") || flags.has("-v")) { console.log(VERSION); return 0; }
   try {
+    // `init` is a subcommand, so a repo directory literally named
+    // "init" is linted as ./init, not bare `init`.
+    if (positional[0] === "init") return init(positional.slice(1), flags);
     if (flags.has("--compile")) {
+      if (flags.has("--dry-run")) throw new UsageError("--dry-run only applies with init");
       if (positional.length) throw new UsageError(`unexpected argument: ${positional[0]}`);
       return compile(flags);
     }
-    if (flags.has("--force") || flags.has("--check") || flags.has("--out") || flags.has("--targets"))
-      throw new UsageError("--force/--check/--out/--targets only apply with --compile");
+    if (flags.has("--force") || flags.has("--check") || flags.has("--out") ||
+        flags.has("--targets") || flags.has("--dry-run"))
+      throw new UsageError(
+        "--force only applies with init or --compile; " +
+        "--check/--out/--targets only apply with --compile; " +
+        "--dry-run only applies with init");
     if (positional.length > 1) throw new UsageError(`unexpected argument: ${positional[1]}`);
     const failOn = ((flags.get("--fail-on") as string | undefined) ?? "error") as "error" | "warn";
     if (failOn !== "error" && failOn !== "warn")

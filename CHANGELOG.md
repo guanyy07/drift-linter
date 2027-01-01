@@ -8,6 +8,32 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `init` scaffolding subcommand (`drift-linter init [repoPath]
+  [--dry-run] [--force]`) to lower the adoption barrier from "tried it
+  once" to "CI checks rule files on every PR": writes exactly two
+  files — a minimal `.drift-linter.json` (the two most-tweaked keys,
+  `exclude` and `severity`, at their empty defaults; no `_comment`
+  field, since unknown config keys are errors, and no copied scalar
+  defaults to freeze) and `.github/workflows/drift-linter.yml`
+  (push + pull_request, the bundled Action with `format: github`
+  inline annotations and `fail-on: error`, plus a commented `since`
+  PR-mode line). The Action is pinned to `@main` because the
+  `format`/`since` inputs are ahead of the v1.0.0 tag; the generated
+  file documents the pin-to-tag alternative. Never silently
+  overwrites: every target is classified before anything is written,
+  so a differing existing file means zero writes, the conflicts
+  listed, and exit 2 (`--force` overwrites); already-identical files
+  (BOM/CRLF-insensitive) report `unchanged` and exit 0. `--dry-run`
+  prints both paths with full contents and writes nothing; conflicts
+  are reported in the preview but do not fail it (a preview is not a
+  check). A directory blocking a target path is refused even with
+  `--force`. Output lists the rule files detected in the repo (or a
+  hint when there are none yet) and points at the documented config
+  keys. Lint/compile flags combined with `init` are refused (exit 2),
+  never ignored; `--dry-run` outside `init` likewise. Note `init` is
+  now a subcommand: lint a directory literally named `init` as
+  `./init`. Library: `buildInitFiles()` (pure plan generation) and
+  the `InitFile` type; the CLI owns the filesystem.
 - GitHub Actions annotation output (`--github`, printed to stdout
   like `--json` / `--sarif` / `--junit`, mutually exclusive with all
   three): one workflow-command annotation per diagnostic

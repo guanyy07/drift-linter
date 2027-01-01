@@ -35,7 +35,7 @@ format so the copies cannot drift from each other either.
 > **Release status:** npm latest is **1.0.0**. This README describes the
 > unreleased **1.1.0** on `main` — symbol checks, the structural/budget
 > rules, SARIF, JUnit XML, GitHub annotations, baseline / changed-only mode,
-> `--fix`, and turbo/nx /
+> `--fix`, `init` scaffolding, and turbo/nx /
 > pnpm-workspace awareness are not in the npm 1.0.0 package yet (the
 > publish is pending npm Trusted Publishing setup; see
 > [CHANGELOG.md](./CHANGELOG.md)). Until it lands, run those from a
@@ -93,6 +93,64 @@ pkg/AGENTS.md:3  warn  conflicting-directive  Directive conflict: this file requ
 4 problem(s) in 2 rule file(s)
 [exit 0]
 ```
+
+## Set up a repo (`init`)
+
+Zero-config linting needs no setup, but committing config + CI is what
+keeps drift out. One command scaffolds both:
+
+```bash
+npx drift-linter init .            # write the two files below
+npx drift-linter init . --dry-run  # preview paths + full contents, write nothing
+```
+
+It writes exactly two files. `.drift-linter.json` starts as the two
+most-tweaked keys at their empty defaults — JSON has no comments and
+unknown keys are errors, so there is no `_comment` field and no copied
+scalar defaults to freeze; see [Configuration](#configuration) for
+every key:
+
+```json
+{
+  "exclude": [],
+  "severity": {}
+}
+```
+
+`.github/workflows/drift-linter.yml` runs the bundled Action on every
+push and pull request with inline PR-diff annotations (excerpt;
+`--dry-run` prints the exact file, comments included):
+
+```yaml
+name: drift-linter
+on:
+  push:
+  pull_request:
+jobs:
+  drift-linter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: guanyy07/drift-linter@main
+        with:
+          format: github
+          fail-on: error
+```
+
+The Action is pinned to `@main` for now because the `format` / `since`
+inputs are ahead of the latest release tag; the generated file explains
+how to pin a release tag instead (see [CI usage](#ci-usage)).
+
+`init` never silently overwrites: if either target exists with
+different content, it writes **nothing**, lists the conflicts and exits
+2 — pass `--force` to overwrite. Files already identical are reported
+`unchanged` (exit 0), so re-running is safe. `--dry-run` is a preview,
+not a check: conflicts are reported in the preview but do not fail it.
+The output also lists the rule files detected in the repo, so you can
+see what CI will check once you commit; if there are none yet, it says
+so (not an error — add an `AGENTS.md` and it will be checked). Note
+`init` is a subcommand: to lint a directory literally named `init`,
+pass `./init`.
 
 ## What it checks
 
@@ -395,6 +453,9 @@ target changed without its re-exporting file is not surfaced by
 `--changed-only`.
 
 ## CI usage
+
+`drift-linter init` (above) generates a ready-made workflow; the
+pieces below are for wiring it up by hand.
 
 Plain step:
 
