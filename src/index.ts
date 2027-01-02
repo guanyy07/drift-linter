@@ -679,7 +679,13 @@ function parseMake(args: string[], line: number, allowRunless: boolean, cdDir: s
 
 /** Parse one shell-ish command segment; returns script/task references (possibly several). */
 function parseCommand(segment: string, line: number, cdDir: string | null, allowRunless: boolean): Reference[] {
-  const tokens = segment.trim().split(/\s+/).map((t) => t.replace(/^['"`(]+|['"`,;)]+$/g, "")).filter(Boolean);
+  // Token cleanup strips quoting/bracketing and one sentence-final
+  // punctuation mark ("run npm run deploy." names the deploy script,
+  // not "deploy.") — but not a pnpm/turbo dependency selector's
+  // trailing "..." (`--filter @acme/web...`), which resolution reads.
+  const tokens = segment.trim().split(/\s+/)
+    .map((t) => t.replace(/^['"`(]+/, "").replace(/(?<!\.\.)[.!?]$/, "").replace(/['"`,;)]+$/, ""))
+    .filter(Boolean);
   let i = 0;
   while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]) || tokens[i] === "cross-env" || tokens[i] === "env")) i++;
   // Runner wrappers: `npx turbo run build`, `pnpm exec nx run app:test`.
@@ -839,9 +845,47 @@ function extractScripts(
       continue;
     }
     out.push(...parseCommand(seg, line, cdDir, allowRunless));
+    if (!allowRunless) {
+      // Prose: an explicit `run` form is a command wherever it sits in
+      // the sentence, not only at the start of the line — "Before
+      // merging, run npm run deploy", a bullet or numbered item without
+      // backticks ("- npm run deploy"), a heading. Parsing only the
+      // segment start extracted nothing from those, so a renamed
+      // script documented in plain sentences linted clean while the
+      // same command backticked or at line start was an error.
+      // Run-less forms stay code-span/fence only ("yarn is great" is
+      // not a script reference), which parseCommand already enforces
+      // for every form except yarn's workspace selectors — those are
+      // also noun phrases ("the yarn workspace web package"), so in
+      // mid-sentence prose they count only with an explicit `run`.
+      // Words naming the mechanism itself ("npm run scripts are
+      // defined in package.json") are not script names either.
+      // A `$`-prefixed prose segment keeps its old meaning (money /
+      // quoted transcript, not an instruction): the prompt is only
+      // stripped in code contexts.
+      if (seg.startsWith("$ ")) continue;
+      for (const m of seg.matchAll(/(?<![\w./-])(?:npm|pnpm|yarn|bun|turbo|nx)(?=\s)/g)) {
+        if (m.index === 0) continue; // segment start already parsed above
+        const rest = seg.slice(m.index);
+        if (/^yarn\s+workspaces?\s/.test(rest) &&
+            !/^yarn\s+workspace\s+\S+\s+run\s/.test(rest) &&
+            !/^yarn\s+workspaces\s+(?:run\s|foreach\b[^;]*\brun\s)/.test(rest))
+          continue;
+        const refs = parseCommand(rest, line, cdDir, false)
+          .filter((r) => !PROSE_GENERIC_RUN_WORDS.has(r.value));
+        // Turbo collects every following bare word as a task; in a
+        // sentence only the first is certainly one ("turbo run build
+        // before merging" is not tasks build/before/merging). The
+        // segment-start parse above keeps the full task list.
+        out.push(...(refs[0]?.runner === "turbo" ? refs.slice(0, 1) : refs));
+      }
+    }
   }
   return cdDir;
 }
+
+/** Words after `npm run` that name the mechanism, not a script, in prose. */
+const PROSE_GENERIC_RUN_WORDS = new Set(["script", "scripts", "command", "commands", "lifecycle"]);
 
 /** ASCII punctuation: a backslash before one of these is a Markdown escape. */
 const ASCII_PUNCT = /[!-/:-@\[-`{-~]/;

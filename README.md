@@ -250,7 +250,10 @@ branch-name prefixes ("Branch names must start with `claude/`"),
 anywhere in the path, `foo` placeholder example names
 (`no_foo_bar.rs`), and package-manager
 builtins (`npm ci`, `pnpm dlx`, ...). Prose like
-"yarn is great" is not a script reference. Symlinked rule files
+"yarn is great" is not a script reference, but an explicit `run` form
+is a command wherever it sits in the sentence — "before merging, run
+npm run deploy", a bullet or numbered item without backticks — and is
+checked like the backticked form. Symlinked rule files
 (`CLAUDE.md -> AGENTS.md`) are checked once.
 
 Non-ASCII paths (`docs/指南.md`, `docs/café.md`) are checked like any

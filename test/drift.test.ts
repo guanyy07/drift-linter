@@ -737,6 +737,43 @@ test("shell prompt prefix: `$ pnpm run build` is the command, not a literal $", 
   assert.deepEqual(extractReferences("$ pnpm run build is the command."), []);
 });
 
+test("prose explicit-run commands are checked mid-sentence, in bullets and quotes", () => {
+  const root = fixture(); // scripts: build, test
+  writeFileSync(join(root, "AGENTS.md"), [
+    "Before merging, run npm run deploy and then pnpm run release.",
+    "- npm run publish-docs",
+    "1. yarn run ship-it",
+    "> turbo run package-it before merging",
+    "Build with npm run build. Test via yarn run test.",
+  ].join("\n"));
+  // The same commands backticked or at line start were already errors;
+  // written as plain sentences / list items they extracted nothing, so
+  // renamed scripts linted clean. Sentence-final periods are not part
+  // of the script name ("release", not "release."), and turbo's
+  // trailing prose words are not extra tasks.
+  assert.deepEqual(
+    lintRepo(root).diagnostics.map((d) => [d.line, d.rule, d.reference]),
+    [
+      [1, "missing-script", "deploy"],
+      [1, "missing-script", "release"],
+      [2, "missing-script", "publish-docs"],
+      [3, "missing-script", "ship-it"],
+      [4, "missing-script", "package-it"],
+    ]);
+  // Precision guards: run-less prose, yarn-workspace noun phrases and
+  // words naming the mechanism itself are still not references, while
+  // targeted and nx explicit forms mid-sentence are.
+  assert.deepEqual(extractReferences([
+    "yarn is great and turbo build is fast",
+    "the yarn workspace web package contains the UI",
+    "the npm run scripts and the npm run lifecycle are documented elsewhere",
+  ].join("\n")), []);
+  assert.deepEqual(
+    extractReferences("Use nx run web:deploy-check, or pnpm --filter @acme/web run ship today.")
+      .map((r) => [r.value, r.runner ?? null]),
+    [["deploy-check", "nx"], ["ship", null]]);
+});
+
 test("matchPattern: globstar matches zero directories and the dir itself", () => {
   assert.ok(matchPattern("**/*.md", "a.md"));
   assert.ok(matchPattern("**/*.md", "x/y/a.md"));

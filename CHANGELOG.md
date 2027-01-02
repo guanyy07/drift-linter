@@ -242,6 +242,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Explicit `run` commands in plain prose are checked wherever they
+  sit in the sentence: "before merging, run npm run deploy", a bullet
+  or numbered item without backticks (`- npm run deploy`), a
+  blockquote or heading. Only a command at the very start of a line
+  was parsed before, so a renamed script documented in ordinary
+  sentences linted clean while the same command backticked was an
+  error. Run-less prose stays unchecked ("yarn is great", "turbo
+  build is fast"), yarn-workspace noun phrases ("the yarn workspace
+  web package") and mechanism words ("npm run scripts are defined
+  in…") are not references, a mid-sentence `turbo run build before
+  merging` names only the first task, and sentence-final punctuation
+  is no longer read as part of the script name (`deploy.`, not a
+  script named `deploy.` — the pnpm/turbo `--filter pkg...` selector
+  keeps its dots).
 - Rule files in subdirectories of the recursive rules directories are
   discovered: `.cursor/rules/frontend/components.mdc`,
   `.claude/rules/frontend/react.md` and
