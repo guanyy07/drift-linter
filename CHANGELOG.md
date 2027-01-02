@@ -242,6 +242,24 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Markdown link extraction now parses inline links instead of matching
+  the first `](` on the line. Escaped syntax is literal text —
+  `\[not a link](docs/missing.md)` was a false `dead-link` error —
+  while escapes inside a real link resolve (`[text\]more](docs/x.md)`
+  and `[guide](docs/my\_file.md)` were previously unchecked, as was
+  `\![alt](docs/x.md)`, a link rather than an image). A badge's outer
+  link is now the reference checked: `[![CI](badge.svg)](docs/gone.md)`
+  previously extracted nothing when the badge image was a URL (a dead
+  outer link linted clean) and extracted the image itself when it was
+  a local path (flagging an asset that is deliberately not checked).
+  Plain nested brackets in link text (`[see [inner] docs](dest)`) now
+  resolve to the outer destination; a nested inline link still wins
+  over its outer brackets. Link syntax inside a title, and
+  unterminated or junk-titled `(...)` tails, no longer produce
+  references. Reference-style definitions resolve escapes in label and
+  destination the same way. Known limit: shortcut/reference links
+  nested in link text are not resolved, so the outer destination is
+  checked even if the inner label is defined elsewhere.
 - Package-manager flag values are no longer read as the subcommand.
   Documented value-taking flags now consume their value, before the
   subcommand and after `run`: `pnpm --reporter silent run build` and

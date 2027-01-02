@@ -591,6 +591,53 @@ test("links: balanced parens, %20 decoding, angle-bracket spaces, HTML href", ()
   assert.deepEqual(r.diagnostics.map((d) => d.reference), ["docs/gone.md"]);
 });
 
+test("links: escaped Markdown syntax is literal; escapes in text/destination resolve", () => {
+  const refs = extractReferences([
+    String.raw`\[not a link](docs/missing.md) and [text\]more](docs/real.md)`,
+    String.raw`\\[real](docs/also-real.md) \![not an image](docs/link.md) \\![image](assets/x.png)`,
+    String.raw`[guide](docs/my\_file.md) [paren](docs/file\(1\).md)`,
+    String.raw`[a\]b]: docs/ref.md`,
+  ].join("\n"));
+  assert.deepEqual(refs.map((r) => [r.kind, r.value]), [
+    ["link", "docs/real.md"],
+    ["link", "docs/also-real.md"],
+    ["link", "docs/link.md"],
+    ["link", "docs/my_file.md"],
+    ["link", "docs/file(1).md"],
+    ["link", "docs/ref.md"],
+  ]);
+});
+
+test("links: badge outer link is checked, its image is not; nested brackets and titles", () => {
+  const refs = extractReferences([
+    "[![CI](https://img.shields.io/badge.svg)](docs/missing.md)",
+    "[![alt](./assets/arch.png)](docs/guide.md)",
+    "![diagram](./assets/arch.png) [see [inner] docs](docs/nested.md)",
+    // A link inside link text wins; the outer brackets are literal.
+    "[outer [inner](docs/inner.md)](docs/outer.md)",
+    // Link syntax inside a title is title text, not a reference.
+    '[titled](docs/titled.md "[fake](docs/fake.md)")',
+    // Unterminated / junk-titled tails render as literal text.
+    "[unterminated](docs/gone.md",
+    "[junk](docs/junk.md not-a-title)",
+  ].join("\n"));
+  assert.deepEqual(refs.map((r) => r.value), [
+    "docs/missing.md", "docs/guide.md", "docs/nested.md",
+    "docs/inner.md", "docs/titled.md",
+  ]);
+  // End to end: the missing badge image is not drift, the dead outer
+  // link wrapping it is.
+  const root = fixture();
+  mkdirSync(join(root, "docs"));
+  writeFileSync(join(root, "docs/guide.md"), "x");
+  writeFileSync(join(root, "AGENTS.md"), [
+    "[![alt](./assets/arch.png)](docs/guide.md)",
+    "[![CI](https://img.shields.io/badge.svg)](docs/gone.md)",
+  ].join("\n"));
+  assert.deepEqual(lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["dead-link", "docs/gone.md"]]);
+});
+
 test("BOM/CRLF rules lint and compile stably", () => {
   const root = fixture();
   writeFileSync(join(root, "AGENTS.md"), "\uFEFF---\r\nglobs: [\"src/**\"]\r\n---\r\nEntry: `src/index.ts`.\r\nBuild: `npm run build`.\r\n");

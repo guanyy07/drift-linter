@@ -806,31 +806,131 @@ function extractScripts(
   return cdDir;
 }
 
-/** Yield inline-link destinations from a line, honouring balanced parens. */
-function linkDestinations(text: string): string[] {
-  const out: string[] = [];
-  const re = /(?<!!)\[[^\]]*\]\(\s*/g;
-  while (re.exec(text) !== null) {
-    let i = re.lastIndex;
-    if (text[i] === "<") {
-      const end = text.indexOf(">", i);
-      if (end === -1) continue;
-      out.push(text.slice(i, end + 1));
-      re.lastIndex = end + 1;
-      continue;
-    }
-    let depth = 0;
+/** ASCII punctuation: a backslash before one of these is a Markdown escape. */
+const ASCII_PUNCT = /[!-/:-@\[-`{-~]/;
+
+/**
+ * Parse an inline link/image tail starting at its `(`: optional
+ * whitespace, an optional destination (angle-bracket form keeps its
+ * `<>` so the caller knows spaces are allowed; backslash escapes are
+ * resolved), an optional quoted/parenthesised title, then `)`.
+ * Returns null when the tail is not well-formed — an unterminated or
+ * junk-titled `(...)` renders as literal text, not a link, so its
+ * would-be destination must not be flagged either.
+ */
+function parseLinkTail(
+  text: string, openParen: number,
+): { dest: string; end: number } | null {
+  let i = openParen + 1;
+  const skipWs = (): boolean => {
     const start = i;
+    while (text[i] === " " || text[i] === "\t") i++;
+    return i > start;
+  };
+  skipWs();
+  let dest = "";
+  if (text[i] === "<") {
+    i++;
+    let inner = "";
+    while (i < text.length && text[i] !== ">") {
+      if (text[i] === "\\" && ASCII_PUNCT.test(text[i + 1] ?? "")) {
+        inner += text[i + 1]; i += 2; continue;
+      }
+      if (text[i] === "<") return null;
+      inner += text[i++];
+    }
+    if (i >= text.length) return null;
+    i++; // the closing >
+    dest = `<${inner}>`;
+  } else if (text[i] !== ")" && text[i] !== '"' && text[i] !== "'") {
+    // Bare destination: no whitespace, balanced unescaped parens
+    // (`docs/file(1).md`); escapes resolve (`docs/my\_file.md`).
+    let depth = 0;
     while (i < text.length) {
       const c = text[i];
-      if (c === "\\") { i += 2; continue; }
+      if (c === "\\" && ASCII_PUNCT.test(text[i + 1] ?? "")) {
+        dest += text[i + 1]; i += 2; continue;
+      }
+      if (c === " " || c === "\t") break;
       if (c === "(") depth++;
       else if (c === ")") { if (depth === 0) break; depth--; }
-      else if (/\s/.test(c) && depth === 0) break; // title follows
+      dest += c;
       i++;
     }
-    if (i > start) out.push(text.slice(start, i).replace(/\\([()])/g, "$1"));
-    re.lastIndex = Math.max(re.lastIndex, i);
+    if (depth !== 0) return null; // unbalanced `(` swallows the closer
+  }
+  // dest === "" here means a title-only tail (`[a]("title")`): the
+  // title needs no separating whitespace when there is no destination.
+  const hadWs = skipWs() || dest === "";
+  if (text[i] === ")") return { dest, end: i + 1 };
+  const quote = text[i];
+  if (!hadWs || (quote !== '"' && quote !== "'" && quote !== "(")) return null;
+  i++;
+  const close = quote === "(" ? ")" : quote;
+  while (i < text.length && text[i] !== close) {
+    if (text[i] === "\\" && ASCII_PUNCT.test(text[i + 1] ?? "")) { i += 2; continue; }
+    if (quote === "(" && text[i] === "(") return null;
+    i++;
+  }
+  if (i >= text.length) return null;
+  i++;
+  skipWs();
+  return text[i] === ")" ? { dest, end: i + 1 } : null;
+}
+
+/**
+ * Parse an inline link or image whose `[` is at `openBracket`, honouring
+ * backslash escapes and balanced nested brackets — a badge
+ * (`[![alt](img)](link)`) is a link whose text is an image, and plain
+ * nested brackets (`[see [inner] docs](dest)`) are link text. A nested
+ * inline *link* inside link text wins over the outer brackets
+ * (CommonMark), so the outer parse fails and the caller rescans and
+ * finds the inner link; a link inside an image's alt text is not
+ * rendered, so it does not invalidate (or get extracted from) the image.
+ */
+function parseInlineLink(
+  text: string, openBracket: number, isImage: boolean,
+): { dest: string; end: number } | null {
+  const stack: boolean[] = [isImage]; // per open bracket: image or link
+  let i = openBracket + 1;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\" && ASCII_PUNCT.test(text[i + 1] ?? "")) { i += 2; continue; }
+    if (c === "!" && text[i + 1] === "[") { stack.push(true); i += 2; continue; }
+    if (c === "[") { stack.push(false); i++; continue; }
+    if (c === "]") {
+      const wasImage = stack.pop()!;
+      i++;
+      if (stack.length === 0)
+        return text[i] === "(" ? parseLinkTail(text, i) : null;
+      if (!wasImage && !isImage && text[i] === "(" && parseLinkTail(text, i))
+        return null; // inner link wins; outer brackets are literal
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Yield inline-link destinations from a line. Images are consumed whole
+ * and yield nothing (badges/assets are not contract references), but a
+ * link wrapping an image yields its own destination. Escaped syntax
+ * (`\[not a link](...)`) is literal text and yields nothing, while an
+ * escaped `!` (`\![alt](...)`) leaves a real link behind.
+ */
+function linkDestinations(text: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\" && ASCII_PUNCT.test(text[i + 1] ?? "")) { i += 2; continue; }
+    const isImage = c === "!" && text[i + 1] === "[";
+    if (!isImage && c !== "[") { i++; continue; }
+    const parsed = parseInlineLink(text, isImage ? i + 1 : i, isImage);
+    if (!parsed) { i++; continue; }
+    if (!isImage && parsed.dest) out.push(parsed.dest);
+    i = parsed.end;
   }
   return out;
 }
@@ -986,16 +1086,22 @@ export function extractReferences(content: string): Reference[] {
     });
     // Reference-style link definitions: `[label]: docs/guide.md "Title"`.
     // Footnote definitions (`[^1]: ...`) are prose, not path references.
-    const refDef = prose.match(/^\s{0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)/);
+    // Escapes in the label (`[a\]b]: ...`) and destination resolve like
+    // inline links; an escaped opening bracket is literal text and the
+    // anchored match already excludes it.
+    const refDef = prose.match(
+      /^\s{0,3}\[(?!\^)(?:\\.|[^\]\\])+\]:\s*(<(?:\\.|[^>\\])+>|\S+)/);
     if (refDef) {
-      const v = parsePathRef(refDef[1], { decode: true, allowSpace: refDef[1].startsWith("<") });
+      const dest = refDef[1].replace(/\\([!-/:-@\[-`{-~])/g, "$1");
+      const v = parsePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
       if (v) refs.push({ kind: "link", value: v.value, line,
         ...(v.symbol ? { symbol: v.symbol } : {}) });
     }
-    // Markdown links (not images: badges/assets are not contract references).
-    // Destinations may contain balanced parentheses (`docs/file(1).md`),
-    // angle-bracket form with spaces (`<docs/my file.md>`), and an optional
-    // title — parse the destination instead of stopping at the first `)`.
+    // Markdown links (not images: badges/assets are not contract
+    // references — but the link wrapping a badge is, and escaped syntax
+    // is literal text). Destinations may contain balanced parentheses
+    // (`docs/file(1).md`), angle-bracket form with spaces
+    // (`<docs/my file.md>`), and an optional title.
     for (const dest of linkDestinations(prose)) {
       const v = parsePathRef(dest, { decode: true, allowSpace: dest.startsWith("<") });
       if (v) refs.push({ kind: "link", value: v.value, line,

@@ -221,7 +221,9 @@ deleted script. Fan-out commands (`pnpm -r run build`,
 cannot be resolved are never flagged.
 
 **False-positive control** is a design goal, not an afterthought. Never
-flagged: URLs and URI schemes, anchors, image/badge links, absolute, `~`,
+flagged: URLs and URI schemes, anchors, images (including a badge's
+image — the link wrapping a badge, `[![alt](img)](docs/guide.md)`, is
+checked like any other link), absolute, `~`,
 env-var (`$HOME`, `${VAR}`, `%APPDATA%`) and Windows paths, scoped packages,
 version strings, dates, `host:port`, placeholders (`src/<mod>/x.ts`,
 `path/to/file.ts`), globs, API routes (`/api/v1`), prose slash tokens
@@ -237,7 +239,10 @@ tokens (`actions/checkout`, and this repo's own slug from `package.json`
 repository / git origin), strikethrough text, removed lines in `diff`
 fences, HTML comments (commented-out references and directives are retired
 text), Markdown link/anchor syntax quoted in a code span
-(`` `[guide](docs/x.md)` `` is an example, not a link), anti-examples
+(`` `[guide](docs/x.md)` `` is an example, not a link) or escaped
+(`\[not a link](docs/x.md)` is literal text; escapes inside a real
+link's text or destination, `[a\]b](docs/my\_file.md)`, resolve),
+anti-examples
 immediately governed by a negation ("`test/` (NOT `spec/` …)"),
 `owner/repo` slugs named as repos ("`supabase/troubleshooting` repo"),
 branch-name prefixes ("Branch names must start with `claude/`"),
