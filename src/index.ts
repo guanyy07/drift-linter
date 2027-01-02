@@ -93,14 +93,25 @@ export const RULE_BASENAMES = new Set([
   ".windsurfrules",     // Windsurf (legacy)
   ".clinerules",        // Cline (single-file form)
 ]);
-/** Directory-scoped rule files: [directory suffix segments, filename predicate]. */
-const RULE_DIRS: Array<[string[], (name: string) => boolean]> = [
-  [[".cursor", "rules"], (n) => n.endsWith(".mdc") || n.endsWith(".md")],
+/**
+ * Directory-scoped rule files: [directory suffix segments, filename
+ * predicate, recursive?]. Cursor, Claude Code and Copilot all load
+ * rule files from subdirectories of their rules directory too
+ * (`.cursor/rules/frontend/components.mdc`,
+ * `.claude/rules/frontend/react.md`,
+ * `.github/instructions/e2e/checkout.instructions.md` — the vendors
+ * document subfolders as the way to organise rules by area), so those
+ * three match at any depth below the suffix. The rest are documented
+ * as flat directories and stay exact: linting a file the vendor never
+ * loads would manufacture drift out of archived notes.
+ */
+const RULE_DIRS: Array<[string[], (name: string) => boolean, boolean?]> = [
+  [[".cursor", "rules"], (n) => n.endsWith(".mdc") || n.endsWith(".md"), true],
   [[".github"], (n) => n === "copilot-instructions.md"], // GitHub Copilot (note: not "muse-instructions.md")
-  [[".github", "instructions"], (n) => n.endsWith(".instructions.md")],
+  [[".github", "instructions"], (n) => n.endsWith(".instructions.md"), true],
   [[".windsurf", "rules"], (n) => n.endsWith(".md")],
   [[".continue", "rules"], (n) => n.endsWith(".md")],
-  [[".claude", "rules"], (n) => n.endsWith(".md")],
+  [[".claude", "rules"], (n) => n.endsWith(".md"), true],
   [[".clinerules"], (n) => n.endsWith(".md")],
 ];
 const SKIP_DIRS = new Set([
@@ -210,8 +221,16 @@ function isRuleFile(root: string, file: string, config: DriftConfig): boolean {
   if (RULE_BASENAMES.has(name)) return true;
   const rel = relative(root, file).split(sep).join("/");
   const dirSegs = rel.split("/").slice(0, -1);
-  for (const [suffix, pred] of RULE_DIRS)
-    if (pred(name) && suffix.every((s, i) => dirSegs[dirSegs.length - suffix.length + i] === s)) return true;
+  for (const [suffix, pred, recursive] of RULE_DIRS) {
+    if (!pred(name)) continue;
+    // The suffix may sit under a package directory (monorepo); a
+    // recursive rules directory may also have organisation
+    // subdirectories between the suffix and the file.
+    for (let at = 0; at + suffix.length <= dirSegs.length; at++) {
+      if (!recursive && at + suffix.length !== dirSegs.length) continue;
+      if (suffix.every((s, i) => dirSegs[at + i] === s)) return true;
+    }
+  }
   for (const extra of config.ruleFiles ?? [])
     if (extra.includes("/") ? rel === extra.replace(/^\.\//, "") : name === extra) return true;
   return false;

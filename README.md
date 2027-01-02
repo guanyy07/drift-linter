@@ -192,10 +192,10 @@ matched case-sensitively, so `.github/PULL_REQUEST_TEMPLATE.md` vs an actual
 
 Rule files discovered anywhere in the tree (outside `node_modules`, `dist`,
 etc.): `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`,
-`GEMINI.md`, `CONVENTIONS.md`, `.cursor/rules/*.mdc` and `*.md`,
+`GEMINI.md`, `CONVENTIONS.md`, `.cursor/rules/**/*.mdc` and `**/*.md`,
 `.github/copilot-instructions.md`,
-`.github/instructions/*.instructions.md`, `.windsurf/rules/*.md`,
-`.continue/rules/*.md`, `.claude/rules/*.md`, `.cursorrules`,
+`.github/instructions/**/*.instructions.md`, `.windsurf/rules/*.md`,
+`.continue/rules/*.md`, `.claude/rules/**/*.md`, `.cursorrules`,
 `.windsurfrules`, `.clinerules` and `.clinerules/*.md` — plus anything
 you add via config.
 

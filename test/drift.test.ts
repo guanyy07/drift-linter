@@ -89,6 +89,32 @@ test("discovers GEMINI.md, copilot instructions, windsurf/continue/claude rules"
   assert.deepEqual(r.diagnostics, []);
 });
 
+test("rule files in subdirectories of recursive rules dirs are discovered", () => {
+  // Cursor, Claude Code and Copilot load rules from subfolders of
+  // their rules directory (organising by area is the documented
+  // layout); those files used to be invisible, so a renamed script
+  // documented only there linted clean. Flat-only vendors stay flat:
+  // a .md under .windsurf/rules/sub/ is not a Windsurf rule.
+  const root = fixture();
+  const nested = [
+    ".cursor/rules/frontend/components.mdc",
+    ".claude/rules/frontend/react.md",
+    ".github/instructions/e2e/checkout.instructions.md",
+    "packages/web/.cursor/rules/ui/buttons.mdc",
+  ];
+  for (const f of nested) {
+    mkdirSync(join(root, dirname(f)), { recursive: true });
+    writeFileSync(join(root, f), "Run `npm run gone`. See `src/index.ts`.");
+  }
+  mkdirSync(join(root, ".windsurf/rules/sub"), { recursive: true });
+  writeFileSync(join(root, ".windsurf/rules/sub/notes.md"), "Run `npm run gone`.");
+  const r = lintRepo(root);
+  assert.equal(r.filesChecked, nested.length);
+  assert.deepEqual(
+    r.diagnostics.map((d) => `${d.file}:${d.rule}`).sort(),
+    nested.map((f) => `${f}:missing-script`).sort());
+});
+
 // ---------------------------------------------------------------- false positives
 
 test("URLs, anchors, images, absolute/home/env paths are not flagged", () => {

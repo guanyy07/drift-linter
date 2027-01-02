@@ -242,6 +242,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Rule files in subdirectories of the recursive rules directories are
+  discovered: `.cursor/rules/frontend/components.mdc`,
+  `.claude/rules/frontend/react.md` and
+  `.github/instructions/e2e/checkout.instructions.md` are all loaded
+  by their vendors (subfolders are the documented way to organise
+  rules by area), but discovery required the rules directory to be
+  the file's immediate parent, so those files were never checked and
+  drift documented only there linted clean. The flat-only vendors
+  (`.windsurf/rules/`, `.continue/rules/`, `.clinerules/`) stay flat.
 - Shell prompt prefixes are no longer a blind spot: `$ pnpm run build`
   in a fenced block or code span extracted nothing at all, so a renamed
   script documented in transcript style linted clean (likewise

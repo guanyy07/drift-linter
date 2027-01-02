@@ -81,9 +81,9 @@ General:
 
 Rule files checked: AGENTS.md, AGENTS.override.md, CLAUDE.md,
 CLAUDE.local.md, GEMINI.md, CONVENTIONS.md,
-.cursor/rules/*.mdc|*.md, .github/copilot-instructions.md,
-.github/instructions/*.instructions.md, .windsurf/rules/*.md,
-.continue/rules/*.md, .claude/rules/*.md, .cursorrules, .windsurfrules,
+.cursor/rules/**/*.mdc|**/*.md, .github/copilot-instructions.md,
+.github/instructions/**/*.instructions.md, .windsurf/rules/*.md,
+.continue/rules/*.md, .claude/rules/**/*.md, .cursorrules, .windsurfrules,
 .clinerules, .clinerules/*.md (plus config ruleFiles).
 
 Exit codes: 0 = no drift at/above --fail-on (or compile up to date, or
