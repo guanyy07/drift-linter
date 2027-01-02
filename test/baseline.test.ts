@@ -33,6 +33,9 @@ test("baseline round-trips and groups duplicates by count", () => {
   assert.equal(baseline.entries.length, 2);
   assert.equal(baseline.entries.find((e) => e.reference === "src/gone.ts")?.count, 2);
   assert.deepEqual(parseBaseline(serializeBaseline(baseline)), baseline);
+  // A baseline re-saved by a Windows editor gains a UTF-8 BOM; that must
+  // not turn the ratchet into a hard error.
+  assert.deepEqual(parseBaseline("\uFEFF" + serializeBaseline(baseline)), baseline);
 });
 
 test("line moves do not resurrect baselined debt; a third copy is new drift", () => {

@@ -159,6 +159,18 @@ export function validateConfig(raw: unknown, source = ".drift-linter.json"): Dri
   return cfg as DriftConfig;
 }
 
+/**
+ * JSON.parse, tolerating a UTF-8 BOM. Windows editors and PowerShell 5.1
+ * write BOM-prefixed JSON by default, and the ecosystem readers of these
+ * files (npm for package.json, Node's JSON loader) strip it — but
+ * JSON.parse itself throws on the BOM. Without this, a BOM config crashed
+ * the whole lint, and a BOM package.json read as "no package here", which
+ * manufactured false missing-script errors for that package's scripts.
+ */
+function parseJsonText(text: string): unknown {
+  return JSON.parse(text.replace(/^\uFEFF/, ""));
+}
+
 export function loadConfig(root: string, options: LintOptions = {}): DriftConfig {
   if (options.config) return validateConfig(options.config, "inline config");
   const path = options.configPath ? resolve(options.configPath) : join(root, ".drift-linter.json");
@@ -167,7 +179,7 @@ export function loadConfig(root: string, options: LintOptions = {}): DriftConfig
     return {};
   }
   let parsed: unknown;
-  try { parsed = JSON.parse(readFileSync(path, "utf8")); }
+  try { parsed = parseJsonText(readFileSync(path, "utf8")); }
   catch (e) { throw new ConfigError(`${path}: invalid JSON (${(e as Error).message})`); }
   return validateConfig(parsed, path);
 }
@@ -1602,7 +1614,7 @@ function readPkg(dir: string, cache?: PkgCache): Pkg | null {
 }
 function readPkgUncached(dir: string): Pkg | null {
   try {
-    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
+    const pkg = parseJsonText(readFileSync(join(dir, "package.json"), "utf8")) as {
       name?: string; scripts?: Record<string, string>;
       dependencies?: Record<string, string>; devDependencies?: Record<string, string>;
       repository?: string | { url?: string };
@@ -1799,7 +1811,7 @@ function collectTurboTasks(root: string, packages: Pkg[]): Set<string> | null {
       const path = join(dir, name);
       if (!existsSync(path)) continue;
       try {
-        const cfg = JSON.parse(readFileSync(path, "utf8")) as {
+        const cfg = parseJsonText(readFileSync(path, "utf8")) as {
           tasks?: Record<string, unknown>; pipeline?: Record<string, unknown>;
         };
         for (const key of [...Object.keys(cfg.tasks ?? {}), ...Object.keys(cfg.pipeline ?? {})])
@@ -1826,7 +1838,7 @@ function collectNx(root: string): { projects: NxProject[]; knownTargets: Set<str
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     if (entries.some((e) => e.name === "project.json")) {
       try {
-        const cfg = JSON.parse(readFileSync(join(dir, "project.json"), "utf8")) as {
+        const cfg = parseJsonText(readFileSync(join(dir, "project.json"), "utf8")) as {
           name?: string; targets?: Record<string, unknown>;
         };
         projects.push({ name: cfg.name, dir, targets: new Set(Object.keys(cfg.targets ?? {})) });
@@ -1844,7 +1856,7 @@ function collectNx(root: string): { projects: NxProject[]; knownTargets: Set<str
   const nxJson = join(root, "nx.json");
   if (existsSync(nxJson)) {
     try {
-      const cfg = JSON.parse(readFileSync(nxJson, "utf8")) as {
+      const cfg = parseJsonText(readFileSync(nxJson, "utf8")) as {
         targetDefaults?: Record<string, unknown>; plugins?: unknown[];
       };
       for (const t of Object.keys(cfg.targetDefaults ?? {})) knownTargets.add(t);
@@ -3596,7 +3608,7 @@ export function serializeBaseline(baseline: BaselineFile): string {
 /** Parse and strictly validate a baseline file. Throws ConfigError. */
 export function parseBaseline(text: string, source = ".drift-baseline.json"): BaselineFile {
   let raw: unknown;
-  try { raw = JSON.parse(text); }
+  try { raw = parseJsonText(text); }
   catch (e) { throw new ConfigError(`${source}: not valid JSON: ${(e as Error).message}`); }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw))
     throw new ConfigError(`${source}: baseline must be a JSON object.`);

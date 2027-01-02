@@ -649,6 +649,24 @@ test("BOM/CRLF rules lint and compile stably", () => {
   assert.equal(evil["AGENTS.md"].split("\n")[0].match(/-->/g)?.length, 1);
 });
 
+test("BOM-prefixed JSON (config, package.json) parses instead of crashing or hiding scripts", () => {
+  // Windows editors / PowerShell 5.1 write a UTF-8 BOM by default; npm
+  // strips it from package.json, so a BOM there is a working repo. The
+  // config must be applied (not just tolerated) and the nested package's
+  // scripts must be seen — while a genuinely missing one still flags.
+  const root = fixture();
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    "\uFEFF" + JSON.stringify({ name: "web", scripts: { dev: "vite" } }));
+  writeFileSync(join(root, ".drift-linter.json"),
+    "\uFEFF" + JSON.stringify({ ignoreReferences: ["src/legacy.ts"] }));
+  writeFileSync(join(root, "packages/web/AGENTS.md"),
+    "Dev: `npm run dev`. Deploy: `npm run deploy`. Legacy: `src/legacy.ts`.");
+  assert.deepEqual(
+    lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "deploy"]]);
+});
+
 test("cd persists across ; and across fenced lines; yarn foreach; pnpm ...selector", () => {
   const root = fixture();
   mkdirSync(join(root, "packages/web"), { recursive: true });

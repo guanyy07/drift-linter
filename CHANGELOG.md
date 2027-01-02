@@ -242,6 +242,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- JSON files with a UTF-8 BOM now parse. Windows editors and
+  PowerShell 5.1 write BOM-prefixed JSON by default and npm strips the
+  BOM from `package.json`, but `JSON.parse` throws on it: a BOM
+  `.drift-linter.json` crashed the whole lint as "invalid JSON", a BOM
+  nested `package.json` read as "no package here" and manufactured
+  false `missing-script` errors for that package's own scripts (a BOM
+  root `package.json` silently left its scripts unchecked), and a BOM
+  baseline file was a hard error. All JSON the linter reads — config,
+  `package.json`, `turbo.json`, `project.json`, `nx.json`, baseline —
+  now strips one leading BOM before parsing, like rule files already
+  did.
 - Markdown link extraction now parses inline links instead of matching
   the first `](` on the line. Escaped syntax is literal text —
   `\[not a link](docs/missing.md)` was a false `dead-link` error —
