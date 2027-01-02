@@ -803,7 +803,13 @@ function extractScripts(
 ): string | null {
   for (const part of text.split(/(\s*&&\s*|\s*;\s*|\s*\|\|\s*|\s*\|\s*)/)) {
     if (/^\s*(&&|\|\||\|)\s*$/.test(part)) continue;
-    const seg = part.trim();
+    // Shell transcripts copy the prompt: `$ pnpm run build` in a fence
+    // or code span is the command `pnpm run build`, prompt and all —
+    // without stripping it, the whole line extracted nothing and a
+    // renamed script linted clean. Code contexts only (allowRunless):
+    // in prose a `$` is money, not a prompt. `$VAR` is untouched, the
+    // prompt is `$` followed by whitespace.
+    const seg = allowRunless ? part.trim().replace(/^\$\s+/, "") : part.trim();
     const cd = seg.match(/^cd(?:\s+(\S+))?$/);
     if (cd) {
       const target = cd[1]?.replace(/^['"]|['"]$/g, "");

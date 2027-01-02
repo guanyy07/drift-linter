@@ -242,6 +242,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Shell prompt prefixes are no longer a blind spot: `$ pnpm run build`
+  in a fenced block or code span extracted nothing at all, so a renamed
+  script documented in transcript style linted clean (likewise
+  `$ make test` and `$ cd packages/web`, whose directory scope was lost
+  with it). The `$ ` prompt is stripped in code contexts only — in
+  prose a `$` is money, not a prompt — and `$VAR` expansions are
+  untouched.
 - `export type * from "./types"` and `export type * as ns from
   "./types"` (TypeScript >= 5.0) are now read as the star re-exports
   they are. They previously parsed as a nameless `type` declaration —

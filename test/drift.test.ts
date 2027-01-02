@@ -687,6 +687,30 @@ test("cd persists across ; and across fenced lines; yarn foreach; pnpm ...select
   assert.deepEqual(r.diagnostics.map((d) => d.reference), ["missing-script"]);
 });
 
+test("shell prompt prefix: `$ pnpm run build` is the command, not a literal $", () => {
+  const root = fixture();
+  mkdirSync(join(root, "packages/web"), { recursive: true });
+  writeFileSync(join(root, "packages/web/package.json"),
+    JSON.stringify({ name: "@acme/web", scripts: { build: "tsc" } }));
+  writeFileSync(join(root, "Makefile"), "test:\n\t@echo ok\n");
+  writeFileSync(join(root, "AGENTS.md"), [
+    "```bash",
+    "$ cd packages/web",
+    "$ pnpm run build",
+    "$ pnpm run renamed-away",
+    "$ echo $HOME",
+    "```",
+    "Or run `$ npm run also-renamed`, then `$ make test`.",
+  ].join("\n"));
+  // The prompt is stripped in fences and code spans alike (cd state
+  // included), so both renamed scripts flag; `$HOME` is not a prompt
+  // and `make test` resolves. In prose a `$` stays money: no reference.
+  assert.deepEqual(
+    lintRepo(root).diagnostics.map((d) => [d.rule, d.reference]),
+    [["missing-script", "renamed-away"], ["missing-script", "also-renamed"]]);
+  assert.deepEqual(extractReferences("$ pnpm run build is the command."), []);
+});
+
 test("matchPattern: globstar matches zero directories and the dir itself", () => {
   assert.ok(matchPattern("**/*.md", "a.md"));
   assert.ok(matchPattern("**/*.md", "x/y/a.md"));
