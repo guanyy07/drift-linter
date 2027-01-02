@@ -242,6 +242,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `export type * from "./types"` and `export type * as ns from
+  "./types"` (TypeScript >= 5.0) are now read as the star re-exports
+  they are. They previously parsed as a nameless `type` declaration —
+  an empty but decidable export set — so every `path#symbol`
+  reference to a symbol behind such a barrel file was a false
+  `missing-symbol` error. `export type{Foo}` (no space before the
+  brace) is recognised too.
 - JSON files with a UTF-8 BOM now parse. Windows editors and
   PowerShell 5.1 write BOM-prefixed JSON by default and npm strips the
   BOM from `package.json`, but `JSON.parse` throws on it: a BOM

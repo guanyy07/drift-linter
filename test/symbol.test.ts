@@ -105,6 +105,29 @@ test("exports that exist pass: declarations, lists, aliases, re-exports, CJS", (
   assert.deepEqual(lintRepo(root).diagnostics, []);
 });
 
+test("export type * re-exports resolve like plain export * (no false missing-symbol)", () => {
+  // `export type * from` / `export type * as ns from` (TS >= 5.0) used
+  // to parse as a nameless `type` declaration: empty, decidable export
+  // set, so every symbol behind the barrel was flagged missing.
+  const root = fixture({
+    "AGENTS.md": rules(
+      "`src/barrel.ts#T` `src/barrel.ts#types` `src/barrel.ts#Nope`"),
+    "src/barrel.ts": [
+      'export type * from "./types.js";',
+      'export type * as types from "./types.js";',
+    ].join("\n"),
+    "src/types.ts": "export type T = string;",
+  });
+  const diags = lintRepo(root).diagnostics;
+  // T and types pass; Nope is still decidable through the followed
+  // star re-export, so exactly that one is flagged.
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].rule, "missing-symbol");
+  assert.equal(diags[0].symbol, "Nope");
+  // Same modifier, no space before the brace: `export type{Foo}`.
+  assert.ok(extractExports('export type{Foo} from "./x.js";').names.has("Foo"));
+});
+
 test("extensionless, directory-index and compiled-name symbol refs resolve", () => {
   const root = fixture({
     "AGENTS.md": rules(

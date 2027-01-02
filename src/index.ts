@@ -1453,7 +1453,7 @@ export function extractExports(content: string): ModuleExports {
     if (/^\s+default\b/.test(rest)) { hasDefault = true; continue; }
     if (/^\s*=(?!=)/.test(rest)) { hasDefault = true; unverifiable = true; continue; } // export = foo
     if (/^\s+as\s+namespace\b/.test(rest)) continue; // UMD global, not a module export
-    if ((mm = rest.match(/^\s+(?:type\s+)?\{/))) {
+    if ((mm = rest.match(/^\s+(?:type(?![\w$])\s*)?\{/))) {
       const open = at + "export".length + mm[0].length - 1;
       const close = matchingBracket(masked, open);
       if (close === -1) { unverifiable = true; continue; }
@@ -1474,18 +1474,21 @@ export function extractExports(content: string): ModuleExports {
       }
       continue;
     }
-    if ((mm = rest.match(new RegExp(`^\\s*\\*\\s+as\\s+(${ID_SRC})\\s+from\\b`, "u")))) {
+    // `export type * as ns from` / `export type * from` (TS >= 5.0):
+    // the `type` modifier changes nothing about which names exist.
+    if ((mm = rest.match(new RegExp(
+      `^\\s*(?:type(?![\\w$])\\s*)?\\*\\s+as\\s+(${ID_SRC})\\s+from\\b`, "u")))) {
       names.add(mm[1]);
       continue;
     }
-    if ((mm = rest.match(/^\s*\*\s+from\s*(['"])/))) {
+    if ((mm = rest.match(/^\s*(?:type(?![\w$])\s*)?\*\s+from\s*(['"])/))) {
       const quoteAt = at + "export".length + mm[0].length - 1;
       const spec = literals.get(quoteAt);
       if (spec !== undefined) starFrom.push(spec);
       else unverifiable = true;
       continue;
     }
-    if (/^\s*\*/.test(rest)) { unverifiable = true; continue; }
+    if (/^\s*(?:type(?![\w$])\s*)?\*/.test(rest)) { unverifiable = true; continue; }
     // Declarations: export [declare] [abstract] [async] function*/class/
     // const/let/var/interface/type/enum/namespace ...
     const decl = rest.match(new RegExp(
